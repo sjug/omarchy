@@ -19,11 +19,20 @@
 # terminal, fonts, GTK/Qt theming, the themes' background stills (no longer in
 # the checkout), Tiny's background, bar and launcher, user directories, and
 # desktop runtime tools (perl: the clipboard service and menu helpers call it;
-# python-gobject: the shell's idle-inhibit helper imports it). omarchy-keyring
-# pins the signer for the few desktop packages supplied by the Omarchy repo.
+# python-gobject: the shell's idle-inhibit helper imports it; ffmpegthumbnailer
+# and libvips: video and image thumbnails and the lock screen's poster;
+# xorg-xrandr: placing X11 tray menus; ripgrep: plugin cloning and the agents
+# panel's session scan; fzf and plocate: the package menus; fastfetch, inxi,
+# expac, less and inetutils: About and omarchy-debug; neovim: the editor the
+# session's EDITOR launcher falls back to). omarchy-keyring pins the signer for
+# the few desktop packages supplied by the Omarchy repo.
 btop
+expac
+fastfetch
+ffmpegthumbnailer
 fontconfig
 foot
+fzf
 gnome-themes-extra
 gum
 herdr
@@ -32,8 +41,13 @@ hyprland-guiutils
 hyprland-preview-share-picker
 hyprsunset
 imagemagick
+inetutils
 inotify-tools
+inxi
 jq
+less
+libvips
+neovim
 noto-fonts
 noto-fonts-cjk-vf
 noto-fonts-emoji
@@ -46,10 +60,12 @@ omarchy-tiny-launcher
 omarchy-tiny-status
 owe
 perl
+plocate
 python-gobject
 qt6-imageformats
 qtengine
 quickshell
+ripgrep
 socat
 ttf-jetbrains-mono-nerd-basic
 ttfx
@@ -61,6 +77,7 @@ xdg-desktop-portal-gtk
 xdg-desktop-portal-hyprland
 xdg-terminal-exec
 xdg-user-dirs
+xorg-xrandr
 
 # group: audio
 # wireplumber pulls PipeWire core; the pulse/alsa bridges are what most apps
@@ -75,22 +92,25 @@ wireplumber
 # group: files
 # Files (SUPER+SHIFT+F), Papers for documents, phone/network mounts,
 # removable-media automount (the default session autostarts
-# omarchy-drive-automount, which drives udisks2), and Disktree, the launcher's
-# disk-usage map.
+# omarchy-drive-automount, which drives udisks2), Disktree, the launcher's
+# disk-usage map, and LocalSend for the Share menu.
 disktree-bin
 folio
 gvfs-mtp
 gvfs-nfs
 gvfs-smb
+localsend
 papers
 udisks2
 
 # group: connectivity
 # Daemons behind the shell's network and bluetooth panels; enabling them
-# stays the host's call.
+# stays the host's call. wireless-regdb is the Wi-Fi regulatory database the
+# kernel loads; without it Wi-Fi falls back to the restrictive world domain.
 bluez
 bluez-utils
 networkmanager
+wireless-regdb
 
 # group: capture
 # Screenshots, recording, color picking, OCR, and QR tools the capture menu
@@ -108,8 +128,11 @@ tesseract-data-eng
 zbar
 
 # group: power
-# Brightness keys and the power-profile switching the session initializes.
+# Brightness keys and the power-profile switching the session initializes;
+# ddcutil and asdcontrol drive external DDC and Apple displays' brightness.
+asdcontrol
 brightnessctl
+ddcutil
 omarchy-power-profiles-daemon
 
 # group: display-manager

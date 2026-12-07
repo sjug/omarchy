@@ -15,7 +15,8 @@ mapfile -t product_packages < <(sed -e 's/[[:space:]]*#.*$//' -e '/^[[:space:]]*
 # bakes the PipeWire bridges into the root image (omarchy-iso's image.packages;
 # omarchy-upgrade-to-quattro installs the same audio stack), and the omarchy
 # package depends on the themes' background stills, which left the checkout.
-product_packages+=(pipewire-alsa pipewire-pulse omarchy-themes-backgrounds)
+# Its omarchy-nvim package depends on neovim, the editor itself.
+product_packages+=(pipewire-alsa pipewire-pulse omarchy-themes-backgrounds neovim)
 mapfile -t desktop_packages < <(sed -e 's/[[:space:]]*#.*$//' -e '/^[[:space:]]*$/d' "$ROOT/install/omarchy-desktop.packages")
 
 (( ${#desktop_packages[@]} > 0 )) || fail "desktop manifest lists packages"
