@@ -11,6 +11,11 @@ source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/base-test.sh"
 # not sneak in.
 mapfile -t product_packages < <(sed -e 's/[[:space:]]*#.*$//' -e '/^[[:space:]]*$/d' \
   "$ROOT/install/omarchy-base.packages" "$ROOT/install/omarchy-other.packages")
+# The product ships a few packages without listing them in either file: the ISO
+# bakes the PipeWire bridges into the root image (omarchy-iso's image.packages;
+# omarchy-upgrade-to-quattro installs the same audio stack), and the omarchy
+# package depends on the themes' background stills, which left the checkout.
+product_packages+=(pipewire-alsa pipewire-pulse omarchy-themes-backgrounds)
 mapfile -t desktop_packages < <(sed -e 's/[[:space:]]*#.*$//' -e '/^[[:space:]]*$/d' "$ROOT/install/omarchy-desktop.packages")
 
 (( ${#desktop_packages[@]} > 0 )) || fail "desktop manifest lists packages"
@@ -27,7 +32,7 @@ for package in "${desktop_packages[@]}"; do
   fi
 done
 if (( ${#not_shipped[@]} > 0 )); then
-  fail "desktop manifest stays within the product package boundary" "not in omarchy-base.packages or omarchy-other.packages and not the keyring bootstrap: ${not_shipped[*]}"
+  fail "desktop manifest stays within the product package boundary" "not shipped by the product (its package lists, image or package dependencies) and not the keyring bootstrap: ${not_shipped[*]}"
 fi
 pass "desktop manifest is a subset of the product package set plus its keyring bootstrap"
 

@@ -2,8 +2,10 @@
 # checkout-backed installs on Arch systems Omarchy did not install.
 #
 # The desktop packages are a strict subset of the product package set
-# (omarchy-base.packages plus omarchy-other.packages), with omarchy-keyring as
-# the one bootstrap addition needed to verify packages from the Omarchy repo.
+# (omarchy-base.packages plus omarchy-other.packages, the PipeWire bridges the
+# ISO bakes into the root image, and the background stills the omarchy package
+# depends on), with omarchy-keyring as the one bootstrap addition needed to
+# verify packages from the Omarchy repo.
 # The default stages deliberately exclude boot, storage, and broad system
 # integration packages (limine, snapper, plymouth, docker, ufw, ...). The
 # display-manager group is a named opt-in and is not included by "all".
@@ -14,9 +16,11 @@
 
 # group: core
 # Compositor, session manager, portals, the Omarchy shell, the shipped
-# terminal, fonts, GTK/Qt theming, user directories, and desktop runtime tools
-# (perl: the clipboard service and menu helpers call it). omarchy-keyring pins
-# the signer for the few desktop packages supplied by the Omarchy repo.
+# terminal, fonts, GTK/Qt theming, the themes' background stills (no longer in
+# the checkout), Tiny's background, bar and launcher, user directories, and
+# desktop runtime tools (perl: the clipboard service and menu helpers call it;
+# python-gobject: the shell's idle-inhibit helper imports it). omarchy-keyring
+# pins the signer for the few desktop packages supplied by the Omarchy repo.
 btop
 fontconfig
 foot
@@ -36,8 +40,13 @@ noto-fonts-emoji
 omacalc
 omarchy-keyring
 omarchy-screensaver
+omarchy-themes-backgrounds
+omarchy-tiny-background
+omarchy-tiny-launcher
+omarchy-tiny-status
 owe
 perl
+python-gobject
 qt6-imageformats
 qtengine
 quickshell
@@ -65,15 +74,16 @@ wireplumber
 
 # group: files
 # Files (SUPER+SHIFT+F), Papers for documents, phone/network mounts,
-# removable-media automount (the default session autostarts udiskie), and
-# Disktree, the launcher's disk-usage map.
+# removable-media automount (the default session autostarts
+# omarchy-drive-automount, which drives udisks2), and Disktree, the launcher's
+# disk-usage map.
 disktree-bin
 folio
 gvfs-mtp
 gvfs-nfs
 gvfs-smb
 papers
-udiskie
+udisks2
 
 # group: connectivity
 # Daemons behind the shell's network and bluetooth panels; enabling them
