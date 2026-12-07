@@ -112,7 +112,12 @@ cat > "$scratch/bin/omarchy-launch-floating-terminal-with-presentation" <<'STUB'
 #!/bin/bash
 echo "terminal $*" >> "$CALL_LOG"
 STUB
-chmod +x "$scratch/bin/omarchy-shell" "$scratch/bin/omarchy-launch-floating-terminal-with-presentation"
+# A product install unless INSTALLATION_TYPE says otherwise, never the host's.
+cat > "$scratch/bin/omarchy-installation-type" <<'STUB'
+#!/bin/bash
+echo "${INSTALLATION_TYPE:-product}"
+STUB
+chmod +x "$scratch/bin/omarchy-shell" "$scratch/bin/omarchy-launch-floating-terminal-with-presentation" "$scratch/bin/omarchy-installation-type"
 # The real PAM step skips sudo when it is already root, so a root run of this
 # test would edit the host's /etc/pam.d. Never the real one.
 cat > "$scratch/bin/omarchy-apply-fingerprint-pam" <<'STUB'
@@ -408,3 +413,12 @@ OMARCHY_PATH="$scratch" "$setup_script" > "$scratch/output" 2>&1 < /dev/null ||
 [[ $(<"$CALL_LOG") == $'shell shell summon omarchy.fingerprint\nterminal omarchy-setup-security-fingerprint --terminal' ]] ||
   fail "setup without the panel or a terminal opens the terminal setup and nothing else" "$(cat "$CALL_LOG")"
 pass "setup opens a floating terminal when it has neither the panel nor a terminal"
+
+# The panel's root helper runs the packaged Omarchy, which a desktop overlay
+# lacks, so an overlay goes to the terminal setup even with the panel there.
+: > "$CALL_LOG"
+INSTALLATION_TYPE=desktop_overlay SHELL_ANSWER=ok OMARCHY_PATH="$scratch" "$setup_script" > "$scratch/output" 2>&1 < /dev/null ||
+  fail "setup on a desktop overlay succeeds by opening a terminal" "$(cat "$scratch/output")"
+[[ $(<"$CALL_LOG") == "terminal omarchy-setup-security-fingerprint --terminal" ]] ||
+  fail "setup on a desktop overlay opens the terminal setup without summoning the panel" "$(cat "$CALL_LOG")"
+pass "setup on a desktop overlay runs in a terminal, not the panel"

@@ -11,8 +11,11 @@ set -e
 # or a session whose shell doesn't answer (SSH, a console), runs it right here.
 # The menu and the first-run invitation start this with no terminal, so with
 # the panel unavailable (its plugin disabled, say) it opens one for itself.
+# The panel's root helper runs the packaged Omarchy, which a desktop overlay
+# doesn't have, so there setup always runs in a terminal.
 if [[ ${1:-} != "--terminal" ]]; then
-  if [[ $(omarchy-shell shell summon omarchy.fingerprint 2>/dev/null) == "ok" ]]; then
+  if [[ $(omarchy-installation-type --classify-only 2>/dev/null) != "desktop_overlay" &&
+    $(omarchy-shell shell summon omarchy.fingerprint 2>/dev/null) == "ok" ]]; then
     exit 0
   elif [[ ! -t 0 ]]; then
     exec omarchy-launch-floating-terminal-with-presentation "omarchy-setup-security-fingerprint --terminal"
