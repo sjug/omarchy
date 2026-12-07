@@ -48,6 +48,8 @@ Before greetd starts, `omarchy-system-wait-drm` (`etc/systemd/system/greetd.serv
 
 After sleep, `omarchy-system-login-recover` (from drop-ins on systemd's sleep services) restarts the display manager when no session holds a local seat: a greeter or autologin that couldn't start while the sleep froze `user.slice` leaves greetd failed once systemd stops restarting it; SDDM stayed up without either (#19271).
 
+A desktop overlay has no `/usr/share/omarchy`: its `display-manager` stage renders root-owned copies of the login screen under `/usr/local/share/omarchy-overlay/splash`, and of `omarchy-system-wait-drm` and `omarchy-system-login-recover` for overlay-named copies of their drop-ins, with those paths rewritten, and refuses a login-screen file that names any other path under `/usr/share/omarchy` or `/usr/bin/omarchy-*` ([`update-process.md`](update-process.md#desktop-overlay-path)).
+
 ## The handoff to the desktop
 
 From the drive unlock to the desktop, the screen goes from the splash's last frame to the startup cover (`shell/startup-cover.qml`), which draws the splash's logo and bar where the splash did, without the console or a blank screen between them. Without autologin, the splash hands over to the login screen's window the same way; from there to the desktop the console still shows (see [Limits](#limits)).

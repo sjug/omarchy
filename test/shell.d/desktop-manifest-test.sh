@@ -127,15 +127,16 @@ awk '
 pass "desktop manifest carries omasnap in the capture group for screenshot and clipboard editing"
 
 # Login integration is a named opt-in rather than part of the desktop's "all"
-# path. Keep the complete SDDM Wayland package pair together in that group.
+# path. That group is greetd alone: the login screen it runs needs nothing
+# beyond core, and no second display manager belongs beside it.
 mapfile -t display_manager_packages < <(awk '
   /^# group: / { in_group = ($3 == "display-manager"); next }
   { sub(/[[:space:]]*#.*$/, "") }
   in_group && NF { print }
 ' "$ROOT/install/omarchy-desktop.packages")
-[[ ${display_manager_packages[*]} == "qt6-wayland sddm" ]] ||
-  fail "display-manager carries exactly SDDM and its Wayland support" "present: ${display_manager_packages[*]}"
-pass "display-manager carries exactly SDDM and its Wayland support"
+[[ ${display_manager_packages[*]} == "greetd" ]] ||
+  fail "display-manager carries exactly greetd" "present: ${display_manager_packages[*]}"
+pass "display-manager carries exactly greetd"
 
 # Patterns, not names: the point is that no future limine-*, snapper-*, or
 # similar companion package can slip in when one gets added to the product.

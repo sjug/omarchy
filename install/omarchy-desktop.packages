@@ -103,7 +103,8 @@ brightnessctl
 omarchy-power-profiles-daemon
 
 # group: display-manager
-# Optional graphical login. Kept out of "all" because it enables a system
-# service and takes ownership of the display-manager slot at boot.
-qt6-wayland
-sddm
+# Optional graphical login: greetd running Omarchy's login screen. Kept out of
+# "all" because it enables a system service and takes ownership of the
+# display-manager slot at boot. The greeter's Hyprland, Quickshell, and font
+# come from core, which this stage requires.
+greetd

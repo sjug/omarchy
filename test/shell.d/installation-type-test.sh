@@ -151,6 +151,7 @@ expected_guarded_commands=(
   omarchy-migrate
   omarchy-overlay-migrate
   omarchy-overlay-stages
+  omarchy-theme-set-splash
   omarchy-update
   omarchy-update-available
   omarchy-update-dev

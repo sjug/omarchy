@@ -105,3 +105,18 @@ assert_login "nothing from SDDM leaves the login screen to nobody in particular"
 login alice --autologin
 login --reset
 assert_login "--reset forgets the user and the autologin" "" ""
+
+# A desktop overlay has no product tree; its display-manager stage installs the
+# login screen under /usr/local, and greetd must run that copy.
+new_tree
+mkdir -p "$tree/usr/local/share/omarchy-overlay/splash"
+touch "$tree/usr/local/share/omarchy-overlay/splash/greeter"
+login alice --autologin
+grep -qx 'command = "/usr/local/share/omarchy-overlay/splash/greeter alice"' "$config" &&
+  grep -qx 'command = "/usr/local/share/omarchy-overlay/splash/login-session"' "$config" ||
+  fail "an overlay's login screen runs from its root-owned copy" "$(cat "$config")"
+pass "an overlay's login screen runs from its root-owned copy"
+mkdir -p "$tree$splash"
+touch "$tree$splash/greeter"
+login alice
+assert_login "a packaged login screen still wins over an overlay copy" alice ""

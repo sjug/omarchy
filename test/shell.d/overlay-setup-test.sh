@@ -15,6 +15,7 @@ fake_checkout="$test_tmp/checkout"
 test_home="$test_tmp/home"
 stub_bin="$test_tmp/stubs"
 sudo_log="$test_tmp/sudo.log"
+sync_log="$test_tmp/sync.log"
 call_log="$test_tmp/calls.log"
 pacman_conf="$test_tmp/pacman.conf"
 omarchy_conf="$test_tmp/omarchy.conf"
@@ -28,7 +29,7 @@ mkdir -p "$stub_bin" "$test_home" \
   "$fake_checkout/themes/tokyo-night" "$fake_checkout/themes/catppuccin" \
   "$fake_checkout/default/fonts/omarchy" "$fake_checkout/default/bash" \
   "$fake_checkout/default/uwsm/env.d" "$fake_checkout/default/wayland-sessions" \
-  "$fake_checkout/default/sddm/omarchy" "$fake_checkout/etc/sddm.conf.d" \
+  "$fake_checkout/default/splash/ui" "$fake_checkout/default/overlay" "$fake_checkout/etc/pam.d" \
   "$fake_checkout/config/hypr" "$fake_checkout/config/foot" \
   "$fake_checkout/config/git" "$fake_checkout/config/tmux" "$system_root"
 
@@ -41,6 +42,19 @@ cp "$ROOT/bin/omarchy-dev-setup-desktop" "$fake_checkout/bin/"
 cp "$ROOT/bin/omarchy-cmd-present" "$fake_checkout/bin/"
 cp "$ROOT/bin/omarchy-refresh-config" "$fake_checkout/bin/"
 cp "$ROOT/bin/omarchy-done" "$fake_checkout/bin/"
+cp "$ROOT/bin/omarchy-system-login" "$fake_checkout/bin/"
+cp "$ROOT/bin/omarchy-system-login-recover" "$fake_checkout/bin/"
+cp "$ROOT/bin/omarchy-system-wait-drm" "$fake_checkout/bin/"
+cp "$ROOT/default/overlay/login-colors" "$fake_checkout/default/overlay/"
+# Upstream's after-sleep recovery and wait-for-GPU drop-ins, as shipped.
+for login_unit in \
+  systemd-suspend.service.d/10-omarchy-login-recover.conf \
+  systemd-hibernate.service.d/10-omarchy-login-recover.conf \
+  systemd-hybrid-sleep.service.d/10-omarchy-login-recover.conf \
+  systemd-suspend-then-hibernate.service.d/10-omarchy-login-recover.conf \
+  greetd.service.d/10-omarchy-wait-drm.conf; do
+  install -D -m 0644 "$ROOT/etc/systemd/system/$login_unit" "$fake_checkout/etc/systemd/system/$login_unit"
+done
 cp "$ROOT/install/helpers/runtime-link.sh" "$fake_checkout/install/helpers/"
 
 cat >"$fake_checkout/install/omarchy-desktop.packages" <<'PKGS'
@@ -63,8 +77,7 @@ grim
 # group: power
 brightnessctl
 # group: display-manager
-qt6-wayland
-sddm
+greetd
 PKGS
 
 echo 'lua' >"$fake_checkout/config/hypr/hyprland.lua"
@@ -78,15 +91,21 @@ echo 'superwhisper' >"$fake_checkout/config/omarchy/defaults/dictation"
 : >"$fake_checkout/default/bash/env-bootstrap"
 : >"$fake_checkout/default/uwsm/env.d/10-omarchy"
 printf '[Desktop Entry]\n' >"$fake_checkout/default/wayland-sessions/omarchy.desktop"
-printf '[Theme]\nCurrent=omarchy\n' >"$fake_checkout/etc/sddm.conf.d/10-theme.conf"
-printf '[General]\nDisplayServer=wayland\n' >"$fake_checkout/etc/sddm.conf.d/10-wayland.conf"
-echo 'hyprland greeter config' >"$fake_checkout/default/sddm/hyprland.lua"
-echo 'sddm theme' >"$fake_checkout/default/sddm/omarchy/Main.qml"
-echo 'sddm metadata' >"$fake_checkout/default/sddm/omarchy/metadata.desktop"
-echo 'sddm theme config' >"$fake_checkout/default/sddm/omarchy/theme.conf"
-for theme_asset in bullet.png entry.png entry-failed.png lock.png lock-failed.png logo.png; do
-  : >"$fake_checkout/default/sddm/omarchy/$theme_asset"
-done
+# The login screen's sources name the packaged /usr/share/omarchy tree, as
+# upstream's do; the overlay installs copies that name its own.
+splash_source="$fake_checkout/default/splash"
+printf '#!/bin/bash\nexec Hyprland --config /usr/share/omarchy/default/splash/greeter.lua\n' >"$splash_source/greeter"
+echo 'hl.exec_cmd("quickshell --path /usr/share/omarchy/default/splash/ui/greeter.qml")' >"$splash_source/greeter.lua"
+printf '#!/bin/bash\necho XKBLAYOUT=us\n' >"$splash_source/layouts"
+printf '#!/bin/bash\nexec uwsm start hyprland.desktop\n' >"$splash_source/login-session"
+printf 'XDG_SESSION_TYPE DEFAULT=wayland\n' >"$splash_source/login-session.env"
+echo 'session: ["/usr/share/omarchy/default/splash/login-session"]' >"$splash_source/ui/greeter.qml"
+echo 'Splash {}' >"$splash_source/ui/Splash.qml"
+# The boot splash's pieces stay behind.
+printf '#!/usr/bin/ash\n' >"$splash_source/ui-launch"
+chmod +x "$splash_source/greeter" "$splash_source/layouts" "$splash_source/login-session" "$splash_source/ui-launch"
+printf 'session required pam_env.so conffile=/usr/share/omarchy/default/splash/login-session.env readenv=0\n' \
+  >"$fake_checkout/etc/pam.d/omarchy-login"
 echo 'about branding' >"$fake_checkout/icon.txt"
 echo 'screensaver branding' >"$fake_checkout/logo.txt"
 : >"$fake_checkout/migrations/desktop-overlay/100-existing.sh"
@@ -97,9 +116,26 @@ chmod +x "$stub_bin/voxtype"
 
 cat >"$stub_bin/sudo" <<'SH'
 #!/bin/bash
-printf '%s\n' "$*" >>"$OMARCHY_TEST_SUDO_LOG"
+# One line per command, a multi-line script included.
+command_line="$*"
+printf '%s\n' "${command_line//$'\n'/ }" >>"$OMARCHY_TEST_SUDO_LOG"
 if [[ $1 == "pacman-key" && $2 == "--list-keys" && ${OMARCHY_TEST_KEY_PRESENT:-0} == 0 ]]; then
   exit 1
+fi
+# An interrupted or failing privileged write: the matching command fails, or
+# with FAIL_AFTER the one right after the matching command, as if interrupted
+# between the two.
+if [[ -n ${OMARCHY_TEST_SUDO_FAIL:-} && "$*" =~ $OMARCHY_TEST_SUDO_FAIL ]]; then
+  exit 1
+fi
+if [[ -n ${OMARCHY_TEST_SUDO_FAIL_AFTER:-} ]]; then
+  if [[ -e $OMARCHY_TEST_SUDO_LOG.fail-next ]]; then
+    rm -f "$OMARCHY_TEST_SUDO_LOG.fail-next"
+    exit 1
+  fi
+  if [[ "$*" =~ $OMARCHY_TEST_SUDO_FAIL_AFTER ]]; then
+    touch "$OMARCHY_TEST_SUDO_LOG.fail-next"
+  fi
 fi
 case "$1" in
   pacman)
@@ -108,8 +144,8 @@ case "$1" in
     fi
     exit
     ;;
-  cp|install|mv|rm|systemctl|tee|test)
-    "$@"
+  cat|cp|find|install|ln|mv|rm|sh|sync|systemctl|tee|test)
+    OMARCHY_TEST_VIA_SUDO=1 "$@"
     exit
     ;;
 esac
@@ -158,38 +194,115 @@ fi
 exit 0
 SH
 
+# Units are "<name>=enabled|disabled|missing" lines in the state file. Enabling
+# a display manager takes the display-manager.service alias in the fake root,
+# and, as systemd does, only --force takes it from another unit.
 cat >"$stub_bin/systemctl" <<'SH'
 #!/bin/bash
+state="$OMARCHY_TEST_SYSTEMCTL_STATE"
+alias_path="$OMARCHY_TEST_SYSTEM_ROOT/etc/systemd/system/display-manager.service"
+force=0
+args=()
+for arg in "$@"; do
+  if [[ $arg == "--force" ]]; then
+    force=1
+  else
+    args+=("$arg")
+  fi
+done
+set -- "${args[@]}"
+unit="${@: -1}"
+unit="${unit%.service}"
+alias_owner=""
+if [[ -L $alias_path ]]; then
+  alias_owner=$(basename "$(readlink "$alias_path")" .service)
+fi
 case "$1" in
   get-default)
-    sed -n 's/^default=//p' "$OMARCHY_TEST_SYSTEMCTL_STATE"
+    # Fails, printing nothing, after OMARCHY_TEST_GET_DEFAULT_FAIL_SKIP answers.
+    if [[ -n ${OMARCHY_TEST_GET_DEFAULT_FAIL_SKIP:-} ]]; then
+      printf 'x' >>"$state.get-default-calls"
+      if (( $(wc -c <"$state.get-default-calls") > OMARCHY_TEST_GET_DEFAULT_FAIL_SKIP )); then
+        exit 1
+      fi
+    fi
+    sed -n 's/^default=//p' "$state"
     ;;
   is-enabled)
-    unit="${@: -1}"
-    if [[ $unit == "sddm.service" ]] && grep -qx 'sddm=enabled' "$OMARCHY_TEST_SYSTEMCTL_STATE"; then
+    # A query systemctl cannot answer prints nothing.
+    if [[ -n ${OMARCHY_TEST_SYSTEMCTL_PROBE_FAIL:-} && $unit == "${OMARCHY_TEST_SYSTEMCTL_PROBE_FAIL%.service}" ]]; then
+      exit 1
+    fi
+    if grep -qx "$unit=enabled" "$state"; then
       [[ $2 == "--quiet" ]] || echo enabled
       exit 0
+    elif grep -qx "$unit=missing" "$state"; then
+      [[ ${2:-} == "--quiet" ]] || echo not-found
+      exit 1
+    elif grep -qx "$unit=linked" "$state"; then
+      # On the search path, not enabled.
+      [[ ${2:-} == "--quiet" ]] || echo linked
+      exit 1
     else
       [[ ${2:-} == "--quiet" ]] || echo disabled
       exit 1
     fi
     ;;
   enable)
-    if grep -qx 'sddm=missing' "$OMARCHY_TEST_SYSTEMCTL_STATE"; then
+    grep -Eqx "$unit=(enabled|disabled|linked)" "$state" || exit 1
+    if [[ -n $alias_owner && $alias_owner != "$unit" ]] && (( ! force )); then
       exit 1
     fi
-    sed -i 's/^sddm=.*/sddm=enabled/' "$OMARCHY_TEST_SYSTEMCTL_STATE"
+    mkdir -p "${alias_path%/*}"
+    ln -sfn "/usr/lib/systemd/system/$unit.service" "$alias_path"
+    sed -i "s/^$unit=.*/$unit=enabled/" "$state"
     ;;
   disable)
-    if grep -qx 'sddm=missing' "$OMARCHY_TEST_SYSTEMCTL_STATE"; then
-      exit 1
+    grep -Eqx "$unit=(enabled|disabled|linked)" "$state" || exit 1
+    if [[ $alias_owner == "$unit" ]]; then
+      rm -f "$alias_path"
     fi
-    sed -i 's/^sddm=.*/sddm=disabled/' "$OMARCHY_TEST_SYSTEMCTL_STATE"
+    sed -i "s/^$unit=.*/$unit=disabled/" "$state"
     ;;
   set-default)
-    sed -i "s/^default=.*/default=$2/" "$OMARCHY_TEST_SYSTEMCTL_STATE"
+    sed -i "s/^default=.*/default=$2/" "$state"
     ;;
 esac
+SH
+
+# The user's own flushes (transaction records, migration markers) are logged
+# apart from privileged commands, and can fail on demand: OMARCHY_TEST_SYNC_FAIL
+# matches the command, skipping the first OMARCHY_TEST_SYNC_FAIL_SKIP matches.
+cat >"$stub_bin/sync" <<'SH'
+#!/bin/bash
+if [[ -z ${OMARCHY_TEST_VIA_SUDO:-} ]]; then
+  printf 'sync %s\n' "$*" >>"$OMARCHY_TEST_SYNC_LOG"
+  if [[ -n ${OMARCHY_TEST_SYNC_FAIL:-} && "sync $*" =~ $OMARCHY_TEST_SYNC_FAIL ]]; then
+    printf 'x' >>"$OMARCHY_TEST_SYNC_LOG.matches"
+    if (( $(wc -c <"$OMARCHY_TEST_SYNC_LOG.matches") > ${OMARCHY_TEST_SYNC_FAIL_SKIP:-0} )); then
+      exit 1
+    fi
+  fi
+fi
+exec /usr/bin/sync "$@"
+SH
+
+# A listing that fails on demand, as an unreadable directory would.
+cat >"$stub_bin/find" <<'SH'
+#!/bin/bash
+if [[ -n ${OMARCHY_TEST_FIND_FAIL:-} && "find $*" =~ $OMARCHY_TEST_FIND_FAIL ]]; then
+  echo "find: injected failure" >&2
+  exit 1
+fi
+exec /usr/bin/find "$@"
+SH
+
+# The real visudo checks the rendered grant where it is installed.
+cat >"$stub_bin/visudo" <<'SH'
+#!/bin/bash
+if [[ -x /usr/bin/visudo ]]; then
+  exec /usr/bin/visudo "$@"
+fi
 SH
 
 cat >"$stub_bin/xdg-mime" <<'SH'
@@ -213,6 +326,11 @@ cat >"$fake_checkout/bin/omarchy-theme-set" <<'SH'
 printf 'theme-set %s headless=%s\n' "$1" "${OMARCHY_THEME_HEADLESS:-0}" >>"$OMARCHY_TEST_CALL_LOG"
 SH
 
+cat >"$fake_checkout/bin/omarchy-theme-set-splash" <<'SH'
+#!/bin/bash
+printf 'theme-set-splash installation=%s\n' "${OMARCHY_INSTALLATION_CONF_PATH:-}" >>"$OMARCHY_TEST_CALL_LOG"
+SH
+
 cat >"$fake_checkout/bin/omarchy-theme-set-gnome" <<'SH'
 #!/bin/bash
 printf 'theme-set-gnome\n' >>"$OMARCHY_TEST_CALL_LOG"
@@ -227,6 +345,8 @@ SH
 chmod +x "$stub_bin"/* "$fake_checkout/bin"/*
 
 run_setup() {
+  # Each run counts its own matches and get-default answers.
+  rm -f "$sync_log.matches" "$systemctl_state.get-default-calls"
   env -i HOME="$test_home" PATH="$stub_bin:/usr/bin" \
     OMARCHY_TEST_SUDO_LOG="$sudo_log" OMARCHY_TEST_CALL_LOG="$call_log" \
     OMARCHY_TEST_PRODUCT_INSTALLED="${OMARCHY_TEST_PRODUCT_INSTALLED:-}" \
@@ -235,12 +355,43 @@ run_setup() {
     OMARCHY_TEST_INSTALLED_STATE="$installed_state" \
     OMARCHY_TEST_PACMAN_MUTATES="${OMARCHY_TEST_PACMAN_MUTATES:-0}" \
     OMARCHY_TEST_SYSTEMCTL_STATE="$systemctl_state" \
+    OMARCHY_TEST_SYSTEM_ROOT="$system_root" \
+    OMARCHY_TEST_SUDO_FAIL="${OMARCHY_TEST_SUDO_FAIL:-}" \
+    OMARCHY_TEST_SUDO_FAIL_AFTER="${OMARCHY_TEST_SUDO_FAIL_AFTER:-}" \
+    OMARCHY_TEST_SYNC_LOG="$sync_log" \
+    OMARCHY_TEST_SYNC_FAIL="${OMARCHY_TEST_SYNC_FAIL:-}" \
+    OMARCHY_TEST_SYNC_FAIL_SKIP="${OMARCHY_TEST_SYNC_FAIL_SKIP:-0}" \
+    OMARCHY_TEST_FIND_FAIL="${OMARCHY_TEST_FIND_FAIL:-}" \
+    OMARCHY_TEST_SYSTEMCTL_PROBE_FAIL="${OMARCHY_TEST_SYSTEMCTL_PROBE_FAIL:-}" \
+    OMARCHY_TEST_GET_DEFAULT_FAIL_SKIP="${OMARCHY_TEST_GET_DEFAULT_FAIL_SKIP:-}" \
     OMARCHY_UPDATE_UNATTENDED="${OMARCHY_UPDATE_UNATTENDED:-0}" \
     OMARCHY_OVERLAY_SETUP_PACMAN_CONF="$pacman_conf" \
     OMARCHY_OVERLAY_SETUP_OMARCHY_CONF="$omarchy_conf" \
     OMARCHY_OVERLAY_SETUP_SYSTEM_ROOT="$system_root" \
     bash "$fake_checkout/bin/omarchy-overlay-setup" "$@"
 }
+
+# The line number of the first privileged command matching $2 after line $1
+# of the sudo log, empty when there is none.
+log_line_after() {
+  awk -v start="$1" -v pattern="$2" 'NR > start && $0 ~ pattern { print NR; exit }' "$sudo_log"
+}
+
+# Asserts that the privileged commands matching $1, $2, ... happen in that
+# order, each one the first match after the one before.
+assert_log_order() {
+  local description="$1" pattern line=0 next
+  shift
+  for pattern in "$@"; do
+    next=$(log_line_after "$line" "$pattern")
+    [[ -n $next ]] || fail "$description" "missing after line $line: $pattern"$'\n'"$(<"$sudo_log")"
+    line=$next
+  done
+}
+
+# A root-owned file published durably takes four privileged steps: install a
+# temporary copy, flush it, rename it into place, and flush its directory.
+published_file=4
 
 reset_run() {
   rm -rf "$test_home"
@@ -249,9 +400,11 @@ reset_run() {
   mkdir -p "$system_root"
   rm -f "$omarchy_conf"
   rm -f "$installed_state"
-  printf 'sddm=disabled\ndefault=graphical.target\n' >"$systemctl_state"
+  printf 'sddm=disabled\ngreetd=disabled\ndefault=graphical.target\n' >"$systemctl_state"
   : >"$sudo_log"
   : >"$call_log"
+  : >"$sync_log"
+  rm -f "$sync_log.matches"
 }
 
 seed_registration() {
@@ -469,7 +622,7 @@ mkdir -p "$test_home/.config/omarchy/branding"
 echo 'custom about branding' >"$test_home/.config/omarchy/branding/about.txt"
 echo 'custom screensaver branding' >"$test_home/.config/omarchy/branding/screensaver.txt"
 OMARCHY_TEST_INSTALLED_PACKAGES="hyprland foot quickshell ttf-jetbrains-mono-nerd-basic omarchy-keyring" run_setup config >/dev/null
-if (( $(wc -l <"$sudo_log") != 2 )); then
+if (( $(wc -l <"$sudo_log") != 1 + published_file )); then
   fail "config uses sudo only to validate credentials and update the stage ledger" "$(<"$sudo_log")"
 fi
 grep -qx 'sudo-keepalive' "$call_log" ||
@@ -513,8 +666,8 @@ grep -qx "pacman-key --recv-keys 40DFB630FF42BCFFB047046CF0134EE680CAC571 --keys
   fail "core imports only the pinned Omarchy signing key" "$(<"$sudo_log")"
 grep -qx "pacman-key --lsign-key 40DFB630FF42BCFFB047046CF0134EE680CAC571" "$sudo_log" ||
   fail "core locally trusts the pinned Omarchy signing key" "$(<"$sudo_log")"
-if (( $(wc -l <"$sudo_log") != 8 )); then
-  fail "core makes exactly eight direct sudo invocations, including the stage ledger" "$(<"$sudo_log")"
+if (( $(wc -l <"$sudo_log") != 7 + published_file )); then
+  fail "core makes exactly seven direct sudo invocations and the stage ledger's publication" "$(<"$sudo_log")"
 fi
 grep -qx 'sudo-keepalive' "$call_log" || fail "core starts the sudo keepalive for its package transaction" "$(<"$call_log")"
 (( $(wc -l <"$call_log") == 1 )) || fail "core runs no link, lock, or theme steps" "$(<"$call_log")"
@@ -573,7 +726,7 @@ descriptor="$system_root/etc/omarchy/installation.conf"
 expected_descriptor=$'OMARCHY_INSTALLATION=desktop_overlay\nOMARCHY_DESKTOP_OWNER='"$(id -un)"$'\nOMARCHY_DESKTOP_STAGES=core,link,config'
 [[ $(<"$descriptor") == "$expected_descriptor" ]] || fail "registration writes the canonical root-owned stage ledger" "$(<"$descriptor")"
 [[ ! -s $call_log ]] || fail "registration replays no setup actions" "$(<"$call_log")"
-if (( $(wc -l <"$sudo_log") != 2 )); then
+if (( $(wc -l <"$sudo_log") != 1 + published_file )); then
   fail "registration uses sudo only for validation and descriptor installation" "$(<"$sudo_log")"
 fi
 [[ -f $test_home/.local/state/omarchy/desktop-overlay-migrations/100-existing.sh ]] || fail "registration establishes the separate overlay migration baseline"
@@ -628,11 +781,11 @@ printf '[omarchy]\nServer = x\n' >"$pacman_conf"
 seed_config_prerequisites
 mkdir -p "$system_root/usr/local/share/wayland-sessions"
 cp "$fake_checkout/default/wayland-sessions/omarchy.desktop" "$system_root/usr/local/share/wayland-sessions/omarchy.desktop"
-if OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages sddm qt6-wayland" \
+if OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" \
   run_setup register core link config display-manager >"$test_tmp/register-dm.out" 2>"$test_tmp/register-dm.err"; then
   fail "registration accepts display-manager packages without the configured greeter"
 fi
-grep -q "SDDM is not fully configured" "$test_tmp/register-dm.err" ||
+grep -q "greetd login screen is not fully configured" "$test_tmp/register-dm.err" ||
   fail "display-manager registration reports incomplete greeter state" "$(<"$test_tmp/register-dm.err")"
 [[ ! -s $sudo_log ]] || fail "failed display-manager registration happens before sudo" "$(<"$sudo_log")"
 pass "display-manager registration proves the greeter configuration, not only its packages"
@@ -704,19 +857,113 @@ printf '[omarchy]\nServer = x\n' >"$pacman_conf"
 seed_registration core
 OMARCHY_TEST_INSTALLED_PACKAGES="hyprland foot quickshell ttf-jetbrains-mono-nerd-basic omarchy-keyring" run_setup lock >/dev/null
 grep -qx "apply-lock" "$call_log" || fail "lock runs omarchy-apply-lock" "$(<"$call_log")"
-if (( $(wc -l <"$sudo_log") != 2 )); then
+if (( $(wc -l <"$sudo_log") != 1 + published_file )); then
   fail "lock primes sudo, delegates PAM setup, and records the stage" "$(<"$sudo_log")"
 fi
 reset_run
 printf '[omarchy]\nServer = x\n' >"$pacman_conf"
 seed_registration core
 OMARCHY_TEST_INSTALLED_PACKAGES="hyprland foot quickshell ttf-jetbrains-mono-nerd-basic omarchy-keyring" run_setup session-entry >/dev/null
-grep -qx "install -Dm644 $fake_checkout/default/wayland-sessions/omarchy.desktop $system_root/usr/local/share/wayland-sessions/omarchy.desktop" "$sudo_log" ||
-  fail "session-entry installs the greeter session file" "$(<"$sudo_log")"
-if (( $(wc -l <"$sudo_log") != 3 )); then
-  fail "session-entry makes exactly three direct sudo invocations, including the stage ledger" "$(<"$sudo_log")"
+assert_log_order "session-entry publishes the greeter session file durably in one rename" \
+  "^install -Dm644 $fake_checkout/default/wayland-sessions/omarchy.desktop $system_root/usr/local/share/wayland-sessions/.omarchy.desktop.omarchy-new\$" \
+  "^sync -- $system_root/usr/local/share/wayland-sessions/.omarchy.desktop.omarchy-new\$" \
+  "^mv -fT -- $system_root/usr/local/share/wayland-sessions/.omarchy.desktop.omarchy-new $system_root/usr/local/share/wayland-sessions/omarchy.desktop\$" \
+  "^sync -- $system_root/usr/local/share/wayland-sessions $system_root/usr/local/share\$"
+if (( $(wc -l <"$sudo_log") != 1 + 2 * published_file )); then
+  fail "session-entry primes sudo and publishes exactly the session entry and the stage ledger" "$(<"$sudo_log")"
 fi
 pass "lock and session-entry are independent opt-in stages"
+
+# The session entry and the stage ledger are each replaced in one flushed
+# rename: a failure before the rename leaves the old file live, and a rerun
+# publishes the new one.
+reset_run
+printf '[omarchy]\nServer = x\n' >"$pacman_conf"
+seed_registration core
+mkdir -p "$system_root/usr/local/share/wayland-sessions"
+echo 'old session entry' >"$system_root/usr/local/share/wayland-sessions/omarchy.desktop"
+cp "$system_root/etc/omarchy/installation.conf" "$test_tmp/ledger.saved"
+if OMARCHY_TEST_SUDO_FAIL='^sync -- .*/\.omarchy\.desktop\.omarchy-new$' OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages" \
+  run_setup session-entry >/dev/null 2>&1; then
+  fail "a session entry that is not on disk reports success"
+fi
+grep -qx 'old session entry' "$system_root/usr/local/share/wayland-sessions/omarchy.desktop" &&
+  cmp -s "$test_tmp/ledger.saved" "$system_root/etc/omarchy/installation.conf" ||
+  fail "a session entry that is not on disk replaces the old one or is recorded"
+if OMARCHY_TEST_SUDO_FAIL='^sync -- .*/\.installation\.conf\.omarchy-new$' OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages" \
+  run_setup session-entry >/dev/null 2>&1; then
+  fail "a ledger that is not on disk reports success"
+fi
+cmp -s "$test_tmp/ledger.saved" "$system_root/etc/omarchy/installation.conf" ||
+  fail "a ledger that is not on disk replaces the old one"
+OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages" run_setup session-entry >/dev/null
+cmp -s "$fake_checkout/default/wayland-sessions/omarchy.desktop" "$system_root/usr/local/share/wayland-sessions/omarchy.desktop" &&
+  grep -qx 'OMARCHY_DESKTOP_STAGES=core,session-entry' "$system_root/etc/omarchy/installation.conf" ||
+  fail "a rerun does not publish the session entry and ledger"
+pass "the session entry and ledger are replaced durably, or not at all"
+
+# Registration that wrote its ledger but failed to flush the directory after it
+# is finished by running it again; a ledger that is not on disk is never
+# renamed in, and the migration baseline is not marked complete before its
+# markers are on disk.
+reset_run
+printf '[omarchy]\nServer = x\n' >"$pacman_conf"
+seed_config_prerequisites
+baseline_dir="$test_home/.local/state/omarchy/desktop-overlay-migrations"
+if OMARCHY_TEST_SYNC_FAIL="^sync -- $baseline_dir\$" OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages" \
+  run_setup register core link config >/dev/null 2>&1; then
+  fail "registration succeeds with migration markers that are not on disk"
+fi
+[[ ! -e $baseline_dir/.baseline-established && ! -e $system_root/etc/omarchy/installation.conf ]] ||
+  fail "the migration baseline is marked complete, or the ledger written, before its markers are on disk"
+if OMARCHY_TEST_SUDO_FAIL='^sync -- [^ ]*/etc/omarchy [^ ]*/etc$' OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages" \
+  run_setup register core link config >/dev/null 2>&1; then
+  fail "registration succeeds when its ledger's directory is not on disk"
+fi
+grep -qx 'OMARCHY_DESKTOP_STAGES=core,link,config' "$system_root/etc/omarchy/installation.conf" ||
+  fail "the interrupted registration did not get as far as renaming its ledger"
+OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages" run_setup register core link config >"$test_tmp/register-retry.out" 2>&1 ||
+  fail "a rerun does not finish an interrupted registration" "$(<"$test_tmp/register-retry.out")"
+if OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages" run_setup register core link >/dev/null 2>&1; then
+  fail "registration replaces a different existing ledger without --repair"
+fi
+pass "an interrupted registration is finished by a rerun, and only that registration"
+
+# Core repair keeps the invalid descriptor live until the repaired one replaces
+# it, and a repair interrupted after that rename is finished by a rerun.
+reset_run
+printf '[core]\nInclude = /etc/pacman.d/mirrorlist\n' >"$pacman_conf"
+mkdir -p "$system_root/etc/omarchy"
+printf 'not-an-assignment\n' >"$system_root/etc/omarchy/installation.conf"
+# A ledger that does not render completely is never published, though core
+# repair tests the writer's status and so runs it without errexit.
+cp "$fake_checkout/bin/omarchy-overlay-setup" "$test_tmp/setup-before-render-failure"
+sed -i '/^render_recorded_stages() {/a printf "OMARCHY_INSTALLATION=desktop_overlay\\n"; return 1' "$fake_checkout/bin/omarchy-overlay-setup"
+if OMARCHY_TEST_PACMAN_MUTATES=1 run_setup core --repair >"$test_tmp/repair-render.out" 2>&1; then
+  fail "core repair publishes a ledger that did not render" "$(<"$test_tmp/repair-render.out")"
+fi
+cp "$test_tmp/setup-before-render-failure" "$fake_checkout/bin/omarchy-overlay-setup"
+grep -qx 'not-an-assignment' "$system_root/etc/omarchy/installation.conf" ||
+  fail "a ledger that did not render replaces the invalid descriptor" "$(<"$system_root/etc/omarchy/installation.conf")"
+if OMARCHY_TEST_SUDO_FAIL='^sync -- .*/\.installation\.conf\.omarchy-new$' OMARCHY_TEST_PACMAN_MUTATES=1 \
+  run_setup core --repair >"$test_tmp/repair-before-rename.out" 2>&1; then
+  fail "a core repair whose ledger is not on disk reports success"
+fi
+grep -qx 'not-an-assignment' "$system_root/etc/omarchy/installation.conf" &&
+  grep -q 'the previous file is still in place' "$test_tmp/repair-before-rename.out" ||
+  fail "a core repair that failed before its rename removes the invalid descriptor or says otherwise" "$(<"$test_tmp/repair-before-rename.out")"
+if OMARCHY_TEST_SUDO_FAIL='^sync -- [^ ]*/etc/omarchy [^ ]*/etc$' OMARCHY_TEST_PACMAN_MUTATES=1 \
+  run_setup core --repair >"$test_tmp/repair-after-rename.out" 2>&1; then
+  fail "a core repair whose ledger directory is not on disk reports success"
+fi
+grep -q 'was replaced, but could not be flushed to disk; run the same command again' "$test_tmp/repair-after-rename.out" &&
+  ! grep -q 'still in place\|unchanged' "$test_tmp/repair-after-rename.out" ||
+  fail "a core repair that failed after its rename claims the original is unchanged" "$(<"$test_tmp/repair-after-rename.out")"
+OMARCHY_TEST_PACMAN_MUTATES=1 run_setup core --repair >"$test_tmp/repair-retry.out" 2>&1 ||
+  fail "a rerun does not finish an interrupted core repair" "$(<"$test_tmp/repair-retry.out")"
+grep -qx 'OMARCHY_DESKTOP_STAGES=core' "$system_root/etc/omarchy/installation.conf" ||
+  fail "a finished core repair does not leave the core ledger"
+pass "core repair replaces the invalid descriptor durably, and an interrupted repair is finished by a rerun"
 
 # --- display-manager refuses to take over another greeter's systemd alias.
 reset_run
@@ -726,10 +973,79 @@ mkdir -p "$system_root/etc/systemd/system"
 ln -s /usr/lib/systemd/system/gdm.service "$system_root/etc/systemd/system/display-manager.service"
 if OMARCHY_TEST_INSTALLED_PACKAGES="hyprland foot quickshell ttf-jetbrains-mono-nerd-basic omarchy-keyring" \
   run_setup display-manager >/dev/null 2>&1; then
-  fail "display-manager replaces an existing non-SDDM display manager"
+  fail "display-manager replaces a display manager other than SDDM"
 fi
 [[ ! -s $sudo_log ]] || fail "the display-manager conflict is refused before sudo" "$(<"$sudo_log")"
 pass "display-manager refuses to replace another greeter"
+
+# A greetd set up outside this stage is refused too, before anything changes:
+# a rollback could not put its configuration back before removing this one's.
+reset_run
+printf '[omarchy]\nServer = x\n' >"$pacman_conf"
+seed_display_manager_prerequisites
+printf 'sddm=disabled\ngreetd=enabled\ndefault=graphical.target\n' >"$systemctl_state"
+mkdir -p "$system_root/etc/systemd/system" "$system_root/etc/greetd"
+ln -s /usr/lib/systemd/system/greetd.service "$system_root/etc/systemd/system/display-manager.service"
+echo 'host greetd config' >"$system_root/etc/greetd/config.toml"
+if OMARCHY_TEST_INSTALLED_PACKAGES="hyprland foot quickshell ttf-jetbrains-mono-nerd-basic omarchy-keyring greetd" \
+  run_setup display-manager >"$test_tmp/host-greetd.out" 2>&1; then
+  fail "display-manager takes over a greetd set up outside this stage"
+fi
+grep -q 'greetd is already this host.s display manager' "$test_tmp/host-greetd.out" ||
+  fail "the refusal of an existing greetd does not say why" "$(<"$test_tmp/host-greetd.out")"
+[[ ! -s $sudo_log && ! -e $test_home/.local/state/omarchy/dev-setup-desktop/display-manager/active ]] &&
+  grep -qx 'host greetd config' "$system_root/etc/greetd/config.toml" ||
+  fail "the refusal of an existing greetd follows changes to the host" "$(<"$sudo_log")"
+pass "display-manager refuses a greetd it did not set up, before any change"
+
+# A unit that is only linked into the search path is not enabled: greetd linked
+# is no existing greeter, and SDDM linked is recorded as disabled, so rollback
+# never enables it.
+reset_run
+printf '[omarchy]\nServer = x\n' >"$pacman_conf"
+seed_display_manager_prerequisites
+printf 'sddm=linked\ngreetd=linked\ndefault=graphical.target\n' >"$systemctl_state"
+OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages" run_setup display-manager >"$test_tmp/linked.out" 2>&1 ||
+  fail "display-manager refuses a greetd that is only linked" "$(<"$test_tmp/linked.out")"
+linked_dir="$test_home/.local/state/omarchy/dev-setup-desktop/display-manager/transactions/$(<"$test_home/.local/state/omarchy/dev-setup-desktop/display-manager/active")"
+[[ $(<"$linked_dir/sddm-enabled-before") == "disabled" && $(<"$linked_dir/greetd-enabled-before") == "disabled" ]] ||
+  fail "a linked unit is recorded as enabled"
+if grep -qx 'systemctl disable sddm.service' "$sudo_log"; then
+  fail "setup disables an SDDM that was only linked" "$(<"$sudo_log")"
+fi
+: >"$sudo_log"
+OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages" run_setup display-manager-rollback >/dev/null
+if grep -q 'systemctl enable.*sddm' "$sudo_log"; then
+  fail "rollback enables an SDDM that was only linked before" "$(<"$sudo_log")"
+fi
+pass "linked units are not taken for enabled ones"
+
+# The default target is read and checked each time it decides a write: a
+# query that fails when greetd is enabled stops setup before it records the
+# stage, and leaves the next boot's target as it was.
+reset_run
+printf '[omarchy]\nServer = x\n' >"$pacman_conf"
+seed_display_manager_prerequisites
+printf 'sddm=disabled\ngreetd=disabled\ndefault=multi-user.target\n' >"$systemctl_state"
+if OMARCHY_TEST_GET_DEFAULT_FAIL_SKIP=2 OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages" \
+  run_setup display-manager >"$test_tmp/target-failed.out" 2>&1; then
+  fail "setup records the stage although its default-target query failed"
+fi
+grep -qx 'default=multi-user.target' "$systemctl_state" &&
+  ! grep -q 'display-manager' "$system_root/etc/omarchy/installation.conf" ||
+  fail "a failed default-target query is taken for graphical, or the stage is recorded" "$(<"$test_tmp/target-failed.out")"
+: >"$sudo_log"
+if OMARCHY_TEST_GET_DEFAULT_FAIL_SKIP=0 OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages" \
+  run_setup display-manager-rollback >"$test_tmp/target-failed.out" 2>&1; then
+  fail "rollback goes ahead although its default-target query failed"
+fi
+[[ -f $test_home/.local/state/omarchy/dev-setup-desktop/display-manager/active ]] &&
+  ! grep -q '^systemctl set-default\|^rm -rf' "$sudo_log" ||
+  fail "a failed default-target query in rollback changes the target or removes files" "$(<"$sudo_log")"
+OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages" run_setup display-manager-rollback >/dev/null
+grep -qx 'default=multi-user.target' "$systemctl_state" && [[ ! -e $test_home/.local/state/omarchy/dev-setup-desktop/display-manager/active ]] ||
+  fail "rollback after a failed default-target query does not finish on retry"
+pass "a default-target query that fails stops setup and rollback before they act on it"
 
 # A user may deliberately switch to another greeter after initially recording
 # display-manager. Update-time artifact checks must explain how to stop managing
@@ -748,80 +1064,199 @@ grep -q 'omarchy overlay setup display-manager' "$test_tmp/stale-dm.err" ||
 [[ ! -s $sudo_log ]] || fail "stale display-manager preflight changes host state" "$(<"$sudo_log")"
 pass "stale display-manager preflight provides a non-destructive repair and re-adoption path"
 
-# --- display-manager records one baseline, configures authenticated SDDM for
-# the next boot, and rolls every owned path and boot target back exactly.
+# --- display-manager switches an SDDM host to greetd's login screen for the
+# next boot: root-owned copies of the login screen, SDDM's login carried over,
+# and a rollback baseline for every path and service it changes.
 reset_run
 printf '[omarchy]\nServer = x\n' >"$pacman_conf"
 seed_display_manager_prerequisites
-printf 'sddm=disabled\ndefault=multi-user.target\n' >"$systemctl_state"
+printf 'sddm=enabled\ngreetd=disabled\ndefault=multi-user.target\n' >"$systemctl_state"
 mkdir -p \
+  "$system_root/etc/systemd/system" \
   "$system_root/etc/sddm.conf.d" \
-  "$system_root/usr/share/sddm/themes/omarchy" \
+  "$system_root/etc/greetd" \
   "$system_root/var/lib/sddm"
-echo 'original theme config' >"$system_root/etc/sddm.conf.d/10-theme.conf"
-echo 'original autologin' >"$system_root/etc/sddm.conf.d/autologin.conf"
-echo 'original theme asset' >"$system_root/usr/share/sddm/themes/omarchy/original.qml"
-echo 'original state' >"$system_root/var/lib/sddm/state.conf"
+ln -s /usr/lib/systemd/system/sddm.service "$system_root/etc/systemd/system/display-manager.service"
+printf '[Autologin]\nUser=%s\nSession=omarchy\n' "$(id -un)" >"$system_root/etc/sddm.conf.d/autologin.conf"
+printf '[Last]\nUser=root\n' >"$system_root/var/lib/sddm/state.conf"
+cp "$system_root/etc/sddm.conf.d/autologin.conf" "$test_tmp/sddm-autologin.saved"
+cp "$system_root/var/lib/sddm/state.conf" "$test_tmp/sddm-state.saved"
+echo 'package greetd config' >"$system_root/etc/greetd/config.toml"
 
-OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages" run_setup display-manager >/dev/null
+# A privileged probe that cannot run is never taken for absence: setup stops
+# before recording a baseline, and greetd's configuration is never lost.
+if OMARCHY_TEST_SUDO_FAIL='^sh -c .* exists [^ ]*/etc/greetd/config\.toml$' OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages" \
+  run_setup display-manager >"$test_tmp/probe-failed.out" 2>&1; then
+  fail "setup records a baseline although its probe failed" "$(<"$test_tmp/probe-failed.out")"
+fi
+grep -q 'could not check .*/etc/greetd/config.toml as root' "$test_tmp/probe-failed.out" &&
+  [[ ! -e $test_home/.local/state/omarchy/dev-setup-desktop/display-manager/active && ! -e $system_root/usr/local/share/omarchy-overlay ]] &&
+  grep -qx 'package greetd config' "$system_root/etc/greetd/config.toml" ||
+  fail "a failed probe is taken for absence or followed by changes" "$(<"$test_tmp/probe-failed.out")"
+# The same for a display manager whose enablement systemctl cannot report.
+if OMARCHY_TEST_SYSTEMCTL_PROBE_FAIL=sddm.service OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages" \
+  run_setup display-manager >"$test_tmp/probe-failed.out" 2>&1; then
+  fail "setup records SDDM's state although systemctl could not report it"
+fi
+[[ ! -e $test_home/.local/state/omarchy/dev-setup-desktop/display-manager/active && ! -e $system_root/usr/local/share/omarchy-overlay ]] ||
+  fail "an unreported SDDM state is recorded or followed by changes" "$(<"$test_tmp/probe-failed.out")"
+OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages" run_setup display-manager >"$test_tmp/dm.out"
 
-grep -qx "pacman -Syu --needed qt6-wayland sddm" "$sudo_log" ||
-  fail "display-manager installs exactly SDDM and Qt Wayland support" "$(<"$sudo_log")"
+grep -qx "pacman -Syu --needed greetd" "$sudo_log" ||
+  fail "display-manager installs exactly greetd" "$(<"$sudo_log")"
 grep -qx "systemctl set-default graphical.target" "$sudo_log" ||
   fail "display-manager moves a multi-user host to graphical.target" "$(<"$sudo_log")"
-grep -qx "systemctl enable sddm.service" "$sudo_log" ||
-  fail "display-manager enables SDDM without starting it" "$(<"$sudo_log")"
-grep -qx "install -Dm644 $fake_checkout/default/sddm/omarchy/Main.qml $system_root/usr/share/sddm/themes/omarchy/Main.qml" "$sudo_log" ||
-  fail "display-manager publishes theme files through root-owned installs" "$(<"$sudo_log")"
-if grep -q "cp -a $fake_checkout/default/sddm/omarchy" "$sudo_log"; then
-  fail "display-manager preserves user ownership from the checkout into the greeter theme" "$(<"$sudo_log")"
+enable_line=$(grep -nx 'systemctl enable --force greetd.service' "$sudo_log" | cut -d: -f1 || true)
+disable_line=$(grep -nx 'systemctl disable sddm.service' "$sudo_log" | cut -d: -f1 || true)
+[[ -n $enable_line && -n $disable_line ]] && (( enable_line < disable_line )) ||
+  fail "display-manager hands the display-manager alias to greetd before disabling SDDM" "$(<"$sudo_log")"
+[[ $(readlink "$system_root/etc/systemd/system/display-manager.service") == */greetd.service ]] ||
+  fail "greetd owns the display-manager alias for the next boot"
+if grep -q "systemctl start\|systemctl stop\|systemctl restart\|--now" "$sudo_log"; then
+  fail "display-manager starts or stops a live greeter" "$(<"$sudo_log")"
 fi
-if grep -q "systemctl start\|systemctl restart\|autologin.conf.*install" "$sudo_log"; then
-  fail "display-manager neither starts a live greeter nor installs autologin" "$(<"$sudo_log")"
+
+overlay_share="$system_root/usr/local/share/omarchy-overlay"
+if grep -rq '/usr/share/omarchy' "$overlay_share" "$system_root/etc/pam.d/omarchy-login"; then
+  fail "the installed login screen still names the absent product tree" "$(grep -r '/usr/share/omarchy' "$overlay_share" "$system_root/etc/pam.d/omarchy-login")"
 fi
-cmp -s "$fake_checkout/etc/sddm.conf.d/10-theme.conf" "$system_root/etc/sddm.conf.d/10-theme.conf" ||
-  fail "display-manager installs the Omarchy SDDM theme selection"
+grep -qx 'exec Hyprland --config /usr/local/share/omarchy-overlay/splash/greeter.lua' "$overlay_share/splash/greeter" ||
+  fail "the greeter starts its compositor from the overlay's copy" "$(<"$overlay_share/splash/greeter")"
+grep -qx 'session: \["/usr/local/share/omarchy-overlay/splash/login-session"\]' "$overlay_share/splash/ui/greeter.qml" ||
+  fail "the greeter UI starts the session from the overlay's copy"
+grep -qx 'session required pam_env.so conffile=/usr/local/share/omarchy-overlay/splash/login-session.env readenv=0' \
+  "$system_root/etc/pam.d/omarchy-login" || fail "the sessions' PAM service reads the overlay's session environment"
+[[ -x $overlay_share/splash/greeter && -x $overlay_share/splash/login-session && ! -x $overlay_share/splash/greeter.lua ]] ||
+  fail "the login screen keeps its executables executable and nothing else"
+[[ ! -e $overlay_share/splash/ui-launch ]] || fail "display-manager installs the boot splash, which belongs to the host"
+cmp -s "$fake_checkout/default/overlay/login-colors" "$overlay_share/login-colors" ||
+  fail "display-manager installs the login-colors writer"
+if grep -q "cp -a.*$fake_checkout\|install.* $fake_checkout/default/splash" "$sudo_log"; then
+  fail "display-manager publishes checkout files with their owner or unrendered" "$(<"$sudo_log")"
+fi
+[[ -L $overlay_share/splash && $(readlink "$overlay_share/splash") == splash.d/* ]] ||
+  fail "greetd runs the login screen through a link to a complete release"
+grep -q "^install -m 755 .*/splash/greeter $overlay_share/splash.d/[0-9]*/greeter$" "$sudo_log" ||
+  fail "display-manager publishes the login screen through root-owned installs" "$(<"$sudo_log")"
+[[ $(stat -c %a "$overlay_share/splash/ui") == "755" && $(stat -c %a "$overlay_share/splash.d") == "755" ]] ||
+  fail "the greeter user cannot read every directory of the login screen"
+
+# Upstream's after-sleep recovery and wait-for-GPU guard run root-owned copies,
+# never /usr/bin helpers an overlay lacks or the checkout.
+cmp -s "$fake_checkout/bin/omarchy-system-login-recover" "$overlay_share/login-recover" && [[ -x $overlay_share/login-recover ]] &&
+  cmp -s "$fake_checkout/bin/omarchy-system-wait-drm" "$overlay_share/wait-drm" && [[ -x $overlay_share/wait-drm ]] ||
+  fail "display-manager installs root-owned copies of the login recovery and wait-for-GPU helpers"
+for sleep_unit in systemd-suspend systemd-hibernate systemd-hybrid-sleep systemd-suspend-then-hibernate; do
+  grep -qx 'ExecStopPost=-/usr/local/share/omarchy-overlay/login-recover' \
+    "$system_root/etc/systemd/system/$sleep_unit.service.d/10-omarchy-overlay-login-recover.conf" ||
+    fail "$sleep_unit does not recover the login screen after sleep"
+done
+grep -qx 'ExecStartPre=-/usr/local/share/omarchy-overlay/wait-drm' \
+  "$system_root/etc/systemd/system/greetd.service.d/10-omarchy-overlay-wait-drm.conf" ||
+  fail "greetd does not wait for the GPU's own driver"
+if grep -rq "/usr/bin/omarchy-\|$fake_checkout" "$system_root/etc/systemd/system"; then
+  fail "a drop-in runs a product helper or the checkout" "$(grep -r "/usr/bin/omarchy-\|$fake_checkout" "$system_root/etc/systemd/system")"
+fi
+reload_line=$(grep -nx 'systemctl daemon-reload' "$sudo_log" | cut -d: -f1 || true)
+[[ -n $reload_line && -n $enable_line ]] && (( reload_line < enable_line )) ||
+  fail "systemd reloads the new drop-ins before greetd is enabled" "$(<"$sudo_log")"
+
+# Durability: the rollback baseline and a release's data are on disk before
+# anything names them; every rename is followed by its directory's flush
+# before the next step; a reload stays owed on disk until it is done.
+share="$system_root/usr/local/share/omarchy-overlay"
+transactions="$test_home/.local/state/omarchy/dev-setup-desktop/display-manager/transactions"
+assert_log_order "the rollback baseline is flushed before the login screen is changed" \
+  "^sync -- $transactions/[.][0-9]+[.]partial/backup/0\$" \
+  "^install -Dm644 .* $system_root/usr/local/share/wayland-sessions/.omarchy.desktop.omarchy-new\$"
+grep -Eq "^sync -- .*$transactions/[.][0-9]+[.]partial/inventory.new" "$sync_log" &&
+  grep -Eq "^sync -- $transactions\$" "$sync_log" &&
+  grep -Eq "^sync -- $test_home/.local/state/omarchy/dev-setup-desktop/display-manager/active.new\$" "$sync_log" ||
+  fail "the transaction's records and active pointer are not flushed" "$(<"$sync_log")"
+assert_log_order "what systemctl changed is on disk before the ledger records the stage" \
+  "^systemctl enable --force greetd.service\$" \
+  "^sync -f -- $system_root/etc/systemd/system\$" \
+  "^install -Dm644 .* $system_root/etc/omarchy/.installation.conf.omarchy-new\$"
+assert_log_order "a release is flushed before it is recorded, and each link rename before the next step" \
+  "^install -m 755 .* $share/splash.d/[0-9]+/greeter\$" \
+  "^sync -- $share/splash.d/[0-9]+ .*$share/splash.d/[0-9]+/greeter( |\$)" \
+  "^sync -- $share/splash.d $share $system_root/usr/local/share\$" \
+  "^ln -sfn [0-9]+ $share/splash.d/pending.omarchy-new\$" \
+  "^mv -fT -- $share/splash.d/pending.omarchy-new $share/splash.d/pending\$" \
+  "^sync -- $share/splash.d\$" \
+  "^mv -fT -- $share/splash.omarchy-new $share/splash\$" \
+  "^sync -- $share\$" \
+  "^rm -f -- $share/splash.d/pending\$" \
+  "^sync -- $share/splash.d\$"
+assert_log_order "a single file is flushed before its rename and its directory after" \
+  "^install -Dm644 .* $system_root/etc/pam.d/.omarchy-login.omarchy-new\$" \
+  "^sync -- $system_root/etc/pam.d/.omarchy-login.omarchy-new\$" \
+  "^mv -fT -- $system_root/etc/pam.d/.omarchy-login.omarchy-new $system_root/etc/pam.d/omarchy-login\$" \
+  "^sync -- $system_root/etc/pam.d $system_root/etc\$"
+assert_log_order "the owed reload is on disk before the first drop-in changes" \
+  "^install -Dm644 /dev/null $share/daemon-reload-pending\$" \
+  "^sync -- $share/daemon-reload-pending $share\$" \
+  "^install -Dm644 .*/.10-omarchy-overlay-login-recover.conf.omarchy-new\$" \
+  "^systemctl daemon-reload\$" \
+  "^rm -f -- $share/daemon-reload-pending\$" \
+  "^sync -- $share\$"
+
+hex='[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
+grant="$system_root/etc/sudoers.d/omarchy-overlay-login-colors"
+[[ $(grep -v '^#' "$grant") == "$(id -un) ALL=(root) NOPASSWD: /usr/local/share/omarchy-overlay/login-colors $hex $hex $hex $hex" ]] ||
+  fail "the login-colors grant covers the owner, the root-owned writer, and four colors only" "$(<"$grant")"
+[[ $(stat -c %a "$grant") == "440" ]] || fail "the login-colors grant is installed read-only" "$(stat -c %a "$grant")"
+[[ ! -e $overlay_share/daemon-reload-pending && ! -e $overlay_share/splash.d/pending ]] ||
+  fail "a completed setup leaves a reload or switch marked unfinished"
+grep -qx "mv -fT -- $system_root/etc/sudoers.d/.omarchy-overlay-login-colors.omarchy-new $grant" "$sudo_log" ||
+  fail "the login-colors grant replaces the old one in a single rename" "$(<"$sudo_log")"
+grep -qx "theme-set-splash installation=$system_root/etc/omarchy/installation.conf" "$call_log" ||
+  fail "display-manager colors the login screen with the current theme once it is recorded" "$(<"$call_log")"
+
+greetd_config="$system_root/etc/greetd/config.toml"
+grep -qx "command = \"/usr/local/share/omarchy-overlay/splash/greeter $(id -un)\"" "$greetd_config" &&
+  grep -qx 'service = "omarchy-login"' "$greetd_config" &&
+  [[ $(sed -n '/^\[initial_session\]/,$ s/^user = "\(.*\)"$/\1/p' "$greetd_config") == "$(id -un)" ]] ||
+  fail "greetd signs in SDDM's autologin user, with autologin, through the sessions' PAM service" "$(<"$greetd_config")"
+cmp -s "$test_tmp/sddm-autologin.saved" "$system_root/etc/sddm.conf.d/autologin.conf" &&
+  cmp -s "$test_tmp/sddm-state.saved" "$system_root/var/lib/sddm/state.conf" ||
+  fail "display-manager changes SDDM's own files, which rolling back to SDDM needs"
 cmp -s "$fake_checkout/default/wayland-sessions/omarchy.desktop" "$system_root/usr/local/share/wayland-sessions/omarchy.desktop" ||
   fail "display-manager installs the Omarchy UWSM session entry"
-[[ ! -e $system_root/etc/sddm.conf.d/autologin.conf ]] || fail "display-manager removes autologin"
-grep -qx 'original state' "$system_root/var/lib/sddm/state.conf" ||
-  fail "display-manager overwrites pre-existing SDDM runtime state"
 
 active_record="$test_home/.local/state/omarchy/dev-setup-desktop/display-manager/active"
 [[ -f $active_record ]] || fail "display-manager records an active rollback transaction"
 transaction_id=$(<"$active_record")
 transaction_dir="$test_home/.local/state/omarchy/dev-setup-desktop/display-manager/transactions/$transaction_id"
-[[ -d $transaction_dir ]] || fail "display-manager keeps the rollback payload"
-grep -qx "test -e $system_root/var/lib/sddm/state.conf" "$sudo_log" ||
-  fail "display-manager does not inspect protected SDDM runtime state through sudo" "$(<"$sudo_log")"
-grep -qx 'original state' "$transaction_dir/backup/7" ||
-  fail "display-manager rollback did not capture the protected SDDM runtime state"
+[[ $(<"$transaction_dir/sddm-enabled-before") == "enabled" && $(<"$transaction_dir/greetd-enabled-before") == "disabled" &&
+  $(<"$transaction_dir/default-target-before") == "multi-user.target" ]] ||
+  fail "display-manager records both display managers and the default target before changing them"
+grep -qx 'package greetd config' "$transaction_dir/backup/0" ||
+  fail "display-manager rollback did not capture greetd's own configuration"
 [[ $(stat -c %a "$test_home/.local/state/omarchy/dev-setup-desktop/display-manager") == "700" ]] ||
   fail "display-manager keeps rollback state private to the user"
-printf '[Last]\nSession=/usr/local/share/wayland-sessions/omarchy.desktop\nUser=remembered-user\n' \
-  >"$system_root/var/lib/sddm/state.conf"
-# The real SDDM state directory is private to sddm. Status must treat it as
-# runtime state and remain accurate without traversing it as the desktop user.
+# The real SDDM state directory is private to sddm. Status must remain accurate
+# without traversing it as the desktop user.
 chmod 000 "$system_root/var/lib/sddm"
-status_output=$(OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages sddm qt6-wayland" run_setup status)
+status_output=$(OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup status)
 chmod 0755 "$system_root/var/lib/sddm"
-grep -q 'display-manager: configured and enabled' <<<"$status_output" ||
+grep -q 'display-manager: configured and enabled (greetd login screen)' <<<"$status_output" ||
   fail "status recognizes a complete display-manager setup" "$status_output"
 grep -q "display-manager-rollback: available (transaction $transaction_id)" <<<"$status_output" ||
   fail "status reports the active display-manager rollback" "$status_output"
-pass "display-manager installs authenticated SDDM for the next boot with a rollback baseline"
+pass "display-manager switches SDDM to greetd's login screen for the next boot with a rollback baseline"
 
 # A release must reject unsupported managed paths before touching an existing
 # transaction. The writer also enforces this independently of preflight.
 cp -a "$transaction_dir" "$test_tmp/transaction-before-rejection"
 cp "$fake_checkout/bin/omarchy-overlay-setup" "$test_tmp/setup-before-rejection"
-sed -i '/^display_manager_paths=(/a display_manager_paths+=("$(system_path /etc/pam.d/sddm)")' "$fake_checkout/bin/omarchy-overlay-setup"
+sed -i '/^validate_display_manager_paths()/i display_manager_paths+=("$(system_path /etc/pam.d/sddm)")' "$fake_checkout/bin/omarchy-overlay-setup"
 for check_option in --check ''; do
   : >"$sudo_log"
   : >"$call_log"
   check_args=(artifacts)
   [[ -z $check_option ]] || check_args+=("$check_option")
-  if OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages sddm qt6-wayland" run_setup "${check_args[@]}" display-manager >"$test_tmp/scope.out" 2>&1; then
+  if OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup "${check_args[@]}" display-manager >"$test_tmp/scope.out" 2>&1; then
     fail "unsupported managed path reaches artifact application"
   fi
   grep -q 'managed display-manager paths are outside the supported scope' "$test_tmp/scope.out" || fail "scope refusal lacks guidance"
@@ -830,10 +1265,22 @@ for check_option in --check ''; do
   [[ $(<"$active_record") == "$transaction_id" ]] || fail "scope rejection changes the active record"
 done
 (
-  # Load the real inventory functions without executing the setup orchestrator.
+  # Load the real path definitions and inventory functions without executing
+  # the setup orchestrator.
+  system_path() {
+    printf '%s%s' "$system_root" "$1"
+  }
+  flush_transaction_records() { :; }
+  flush_user_paths() { :; }
   # shellcheck disable=SC1090
-  source <(sed -n '/^validate_display_manager_paths()/,/^capture_display_manager_path()/p' "$fake_checkout/bin/omarchy-overlay-setup" | sed '$d')
+  source <(sed -n '/^product_splash_dir=/,/^capture_display_manager_path()/p' "$test_tmp/setup-before-rejection" | sed '$d')
+  writer_dir="$test_tmp/writer-control"
+  mkdir -p "$writer_dir"
   # Consumed by the real writer sourced above.
+  # shellcheck disable=SC2034
+  display_manager_recorded_paths=("$system_root/etc/greetd/config.toml")
+  write_display_manager_inventory "$writer_dir" >"$test_tmp/writer.out" 2>&1 ||
+    fail "inventory writer refuses a managed path" "$(<"$test_tmp/writer.out")"
   # shellcheck disable=SC2034
   display_manager_recorded_paths=("$system_root/etc/pam.d/sddm")
   if write_display_manager_inventory "$transaction_dir" >"$test_tmp/writer.out" 2>&1; then
@@ -842,18 +1289,8 @@ done
 )
 diff -r "$test_tmp/transaction-before-rejection" "$transaction_dir" || fail "writer refusal changes rollback data or creates inventory.new"
 cp "$test_tmp/setup-before-rejection" "$fake_checkout/bin/omarchy-overlay-setup"
-OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages sddm qt6-wayland" run_setup artifacts --check display-manager >/dev/null
+OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup artifacts --check display-manager >/dev/null
 pass "unsupported managed paths cannot poison a transaction through preflight or its writer"
-
-# Old records have no inventory. Even a reordered future managed-path array
-# must use the frozen legacy mapping to validate and restore those backups.
-rm "$transaction_dir/inventory"
-sed -i '/^display_manager_paths=(/a display_manager_paths=("${display_manager_paths[1]}" "${display_manager_paths[0]}" "${display_manager_paths[@]:2}" "$(system_path /etc/sddm.conf.d/future.conf)")' \
-  "$fake_checkout/bin/omarchy-overlay-setup"
-echo 'host future config' >"$system_root/etc/sddm.conf.d/future.conf"
-OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages sddm qt6-wayland" run_setup artifacts --check display-manager >/dev/null
-[[ ! -e $transaction_dir/inventory ]] || fail "legacy inventory preflight writes state"
-pass "legacy rollback survives managed-path reordering and additions in read-only preflight"
 
 # Status and repair must not turn a valid foreign-owner ledger into a takeover.
 cp "$system_root/etc/omarchy/installation.conf" "$test_tmp/owner-ledger.saved"
@@ -878,12 +1315,12 @@ pass "status and both repair routes identify the owner without granting a transf
 # consume the transaction that the earlier setup created.
 rm -f "$system_root/etc/omarchy/installation.conf"
 : >"$sudo_log"
-OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages sddm qt6-wayland" \
+OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" \
   run_setup register core link config session-entry display-manager >/dev/null
 [[ $(<"$active_record") == "$transaction_id" ]] || fail "display-manager registration replaces its pre-install rollback record"
 mv "$active_record" "$active_record.saved"
 : >"$sudo_log"
-if OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages sddm qt6-wayland" \
+if OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" \
   run_setup artifacts display-manager >"$test_tmp/artifacts-no-baseline.out" 2>"$test_tmp/artifacts-no-baseline.err"; then
   fail "display-manager artifact reconciliation invents a post-install rollback baseline"
 fi
@@ -895,7 +1332,7 @@ grep -q 'omitting display-manager' "$test_tmp/artifacts-no-baseline.err" ||
 mv "$active_record.saved" "$active_record"
 rm -f "$system_root/etc/omarchy/installation.conf"
 mv "$active_record" "$active_record.saved"
-if OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages sddm qt6-wayland" \
+if OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" \
   run_setup register core link config session-entry display-manager >"$test_tmp/adopt-dm.out" 2>"$test_tmp/adopt-dm.err"; then
   fail "display-manager registration invents a rollback baseline from already-installed Omarchy files"
 fi
@@ -907,7 +1344,7 @@ grep -q 'no valid pre-install rollback transaction exists' "$test_tmp/adopt-dm.e
 # not provide a second route to manufacture the same false baseline.
 seed_registration core,link,config,session-entry
 : >"$sudo_log"
-if OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages sddm qt6-wayland" \
+if OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" \
   run_setup display-manager >"$test_tmp/setup-adopt-dm.out" 2>"$test_tmp/setup-adopt-dm.err"; then
   fail "display-manager setup invents a rollback baseline from already-installed Omarchy files"
 fi
@@ -920,35 +1357,257 @@ mv "$active_record.saved" "$active_record"
 seed_registration core,link,config,session-entry,display-manager
 pass "display-manager adoption paths require and preserve a real pre-install rollback transaction"
 
-echo 'later setup autologin' >"$system_root/etc/sddm.conf.d/autologin.conf"
-OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages sddm qt6-wayland" run_setup display-manager >"$test_tmp/reapply.out"
+# Who greetd signs in, and autologin, are the host's once the login screen is
+# set up: rerunning the stage keeps them instead of carrying SDDM's over again.
+# A path a later release manages is captured before it is first written.
+cat >"$greetd_config" <<TOML
+[terminal]
+vt = 1
+
+[general]
+service = "omarchy-login"
+
+[default_session]
+command = "/usr/local/share/omarchy-overlay/splash/greeter $(id -un)"
+user = "greeter"
+TOML
+cp "$greetd_config" "$test_tmp/greetd-config.saved"
+echo 'host future config' >"$system_root/etc/sddm.conf.d/future.conf"
+sed -i '/^validate_display_manager_paths()/i display_manager_paths+=("$(system_path /etc/sddm.conf.d/future.conf)")' "$fake_checkout/bin/omarchy-overlay-setup"
+# Extending the active transaction's inventory: when the new inventory and the
+# records it names cannot be flushed, the one in use stays, and nothing changes.
+cp "$transaction_dir/inventory" "$test_tmp/inventory-before-extension"
+: >"$sudo_log"
+if OMARCHY_TEST_SYNC_FAIL='^sync -- .*/inventory\.new ' OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" \
+  run_setup display-manager >"$test_tmp/extension-failed.out" 2>&1; then
+  fail "an inventory extension that is not on disk reports success"
+fi
+cmp -s "$test_tmp/inventory-before-extension" "$transaction_dir/inventory" ||
+  fail "an inventory extension that is not on disk replaces the one in use"
+if grep -q "wayland-sessions\|omarchy-overlay\|systemctl" "$sudo_log"; then
+  fail "an inventory extension that is not on disk is followed by changes" "$(<"$sudo_log")"
+fi
+# An unchanged inventory is not rewritten at all.
+: >"$sync_log"
+OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup display-manager >"$test_tmp/reapply.out"
+cmp -s "$test_tmp/greetd-config.saved" "$greetd_config" ||
+  fail "rerunning display-manager replaces greetd's login choices" "$(<"$greetd_config")"
+grep -Fxq "    rollback: reusing transaction $transaction_id" "$test_tmp/reapply.out" || fail "a rerun does not reuse its transaction"
 grep -Fxq "    rollback: captured $system_root/etc/sddm.conf.d/future.conf" "$test_tmp/reapply.out" || fail "extending the transaction does not announce the captured path"
-[[ ! -e $system_root/etc/sddm.conf.d/autologin.conf ]] || fail "explicit setup retains autologin"
-grep -q 'recovery copy:' "$test_tmp/reapply.out" || fail "setup deletes autologin without announcing its backup"
-grep -rlx 'later setup autologin' "$transaction_dir"/autologin-preserved.* >/dev/null || fail "setup loses later autologin edits"
-grep -qx 'original autologin' "$transaction_dir/backup/3" || fail "setup replaces original rollback baseline"
-pass "explicit setup preserves later autologin edits separately from the original baseline"
+: >"$sync_log"
+cp "$transaction_dir/inventory" "$test_tmp/inventory-extended"
+OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup display-manager >/dev/null
+cmp -s "$test_tmp/inventory-extended" "$transaction_dir/inventory" && ! grep -q 'inventory\.new' "$sync_log" ||
+  fail "a rerun rewrites an unchanged inventory" "$(<"$sync_log")"
+future_line=$(grep -nx "$system_root/etc/sddm.conf.d/future.conf" "$transaction_dir/inventory" | cut -d: -f1 || true)
+[[ -n $future_line ]] && grep -qx 'host future config' "$transaction_dir/backup/$((future_line - 2))" ||
+  fail "a newly managed path lacks its original backup"
+pass "rerunning display-manager keeps greetd's login choices and extends its transaction"
 
 : >"$sudo_log"
 : >"$call_log"
 rm -f "$test_home/.config/btop/themes/current.theme"
-OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages sddm qt6-wayland" run_setup artifacts --check display-manager >/dev/null
+OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup artifacts --check display-manager >/dev/null
 [[ ! -s $sudo_log && ! -s $call_log ]] ||
   fail "artifact check mode writes before the update package transaction" "sudo:\n$(<"$sudo_log")\ncalls:\n$(<"$call_log")"
-OMARCHY_TEST_INSTALLED_PACKAGES="sddm qt6-wayland" run_setup artifacts --check display-manager >/dev/null ||
+OMARCHY_TEST_INSTALLED_PACKAGES="greetd" run_setup artifacts --check display-manager >/dev/null ||
   fail "artifact preflight refuses packages that reconciliation is meant to restore"
 
-# Reconciliation owns the installed theme/config files, not whether this host
-# currently launches a greeter or keeps SDDM's mutable runtime state.
-rm -f "$system_root/var/lib/sddm/state.conf"
-echo 'host-added autologin' >"$system_root/etc/sddm.conf.d/autologin.conf"
-printf 'sddm=disabled\ndefault=custom.target\n' >"$systemctl_state"
-OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages sddm qt6-wayland" run_setup artifacts display-manager >/dev/null
-grep -qx 'host-added autologin' "$system_root/etc/sddm.conf.d/autologin.conf" || fail "artifact refresh removes host autologin"
-grep -qx '1' <(head -n 1 "$transaction_dir/inventory") || fail "legacy transaction was not versioned"
-grep -qx 'host future config' "$transaction_dir/backup/8" || fail "new managed path lacks its original backup"
-# Retire that path again and simulate the intervening release overwriting it.
-sed -i '/^display_manager_paths=(.*display_manager_paths\[1\]/c\display_manager_paths=("${display_manager_paths[1]}" "${display_manager_paths[0]}" "${display_manager_paths[@]:2}")' "$fake_checkout/bin/omarchy-overlay-setup"
+# Reconciliation owns the installed login-screen files, not which display
+# manager is enabled, the default target, or who greetd signs in.
+echo 'drifted greeter' >"$overlay_share/splash/greeter"
+wait_drm_unit="$system_root/etc/systemd/system/greetd.service.d/10-omarchy-overlay-wait-drm.conf"
+rm "$wait_drm_unit"
+status_output=$(OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup status)
+grep -q 'display-manager: not configured' <<<"$status_output" ||
+  fail "status does not notice a drifted greeter and a missing drop-in" "$status_output"
+printf 'sddm=disabled\ngreetd=disabled\ndefault=custom.target\n' >"$systemctl_state"
+OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup artifacts display-manager >/dev/null
+grep -qx 'exec Hyprland --config /usr/local/share/omarchy-overlay/splash/greeter.lua' "$overlay_share/splash/greeter" ||
+  fail "artifact reconciliation does not restore the login screen"
+assert_log_order "the previous link is flushed before the live link switches" \
+  "^mv -fT -- $share/splash.d/previous.omarchy-new $share/splash.d/previous\$" \
+  "^sync -- $share/splash.d\$" \
+  "^ln -sfn splash.d/[0-9]+ $share/splash.omarchy-new\$"
+grep -qx 'ExecStartPre=-/usr/local/share/omarchy-overlay/wait-drm' "$wait_drm_unit" && grep -qx 'systemctl daemon-reload' "$sudo_log" ||
+  fail "artifact reconciliation does not restore and load a missing drop-in" "$(<"$sudo_log")"
+cmp -s "$test_tmp/greetd-config.saved" "$greetd_config" || fail "artifact reconciliation replaces greetd's login choices"
+grep -qx "mv -fT -- $system_root/etc/sudoers.d/.omarchy-overlay-login-colors.omarchy-new $grant" "$sudo_log" ||
+  fail "artifact reconciliation does not restore the login-colors grant" "$(<"$sudo_log")"
+[[ $(<"$systemctl_state") == $'sddm=disabled\ngreetd=disabled\ndefault=custom.target' ]] ||
+  fail "display-manager artifact reconciliation changes service or default-target state" "$(<"$systemctl_state")"
+if grep -q 'systemctl enable\|systemctl disable\|systemctl set-default' "$sudo_log"; then
+  fail "display-manager artifact reconciliation invokes service-state changes" "$(<"$sudo_log")"
+fi
+[[ $(<"$active_record") == "$transaction_id" ]] || fail "artifact reconciliation replaces its original baseline"
+(( $(find "$test_home/.local/state/omarchy/dev-setup-desktop/display-manager/transactions" -mindepth 1 -maxdepth 1 -type d | wc -l) == 1 )) ||
+  fail "an idempotent display-manager rerun creates a second transaction"
+pass "display-manager artifact reconciliation preserves rollback, login choices, service, and target state"
+
+# --- A publication that fails partway, as an interrupted update would, leaves
+# the login screen greetd runs complete and in place. The next one switches to
+# a complete release, keeps the replaced one as the last that worked, and drops
+# the partial one. The transaction's baseline stays the state before greetd.
+release_before=$(readlink "$overlay_share/splash")
+cp -a "$overlay_share/$release_before" "$test_tmp/release-before"
+releases_before=$(find "$overlay_share/splash.d" -mindepth 1 -maxdepth 1 -type d | wc -l)
+printf 'session: ["/usr/share/omarchy/default/splash/login-session"]\nupdated: true\n' >"$splash_source/ui/greeter.qml"
+: >"$sudo_log"
+if OMARCHY_TEST_SUDO_FAIL='^install -m 644 .*/ui/greeter\.qml ' OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" \
+  run_setup artifacts display-manager >"$test_tmp/interrupted.out" 2>&1; then
+  fail "a failed login screen publication reports success"
+fi
+[[ $(readlink "$overlay_share/splash") == "$release_before" ]] ||
+  fail "a failed publication moves greetd off its complete login screen"
+diff -r "$test_tmp/release-before" "$overlay_share/splash/" >/dev/null ||
+  fail "a failed publication changes the login screen greetd runs"
+OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup artifacts display-manager >/dev/null
+[[ $(readlink "$overlay_share/splash") != "$release_before" ]] && grep -qx 'updated: true' "$overlay_share/splash/ui/greeter.qml" ||
+  fail "a retried publication does not switch greetd to the new login screen"
+[[ $(readlink "$overlay_share/splash.d/previous") == "${release_before#splash.d/}" ]] &&
+  diff -r "$test_tmp/release-before" "$overlay_share/$release_before" >/dev/null ||
+  fail "the replaced login screen is not kept as the last one that worked"
+# Releases are never deleted: the partial one and the replaced one both stay.
+(( $(find "$overlay_share/splash.d" -mindepth 1 -maxdepth 1 -type d | wc -l) == releases_before + 2 )) ||
+  fail "publication deletes a release" "$(ls "$overlay_share/splash.d")"
+for managed_path in "$system_root/usr/local/share/omarchy-overlay/splash" "$system_root/usr/local/share/omarchy-overlay/splash.d"; do
+  managed_line=$(grep -nx "$managed_path" "$transaction_dir/inventory" | cut -d: -f1 || true)
+  [[ -n $managed_line && $(<"$transaction_dir/path-$((managed_line - 2))-state") == "absent" ]] ||
+    fail "republishing the login screen replaces the rollback baseline from before greetd"
+done
+pass "an interrupted login screen publication leaves the previous one complete and running"
+
+# Interrupted right after the live link is switched, and again right after the
+# previous link is written: the next run finishes that switch, previous names
+# the release it replaced, and nothing is pruned before then.
+for interruption in \
+  '^mv -fT -- .*/omarchy-overlay/splash\.omarchy-new ' \
+  '^mv -fT -- .*/splash\.d/previous\.omarchy-new '; do
+  release_before=$(readlink "$overlay_share/splash")
+  releases_before=$(find "$overlay_share/splash.d" -mindepth 1 -maxdepth 1 -type d | wc -l)
+  printf 'session: ["/usr/share/omarchy/default/splash/login-session"]\nupdated: %s\n' "$interruption" >"$splash_source/ui/greeter.qml"
+  : >"$sudo_log"
+  if OMARCHY_TEST_SUDO_FAIL_AFTER="$interruption" OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" \
+    run_setup artifacts display-manager >"$test_tmp/switch-interrupted.out" 2>&1; then
+    fail "an interrupted switch reports success: $interruption"
+  fi
+  rm -f "$sudo_log.fail-next"
+  [[ -x $overlay_share/splash/greeter && -d $overlay_share/$release_before ]] ||
+    fail "an interrupted switch leaves greetd without a complete login screen: $interruption"
+  OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup artifacts display-manager >/dev/null
+  [[ $(readlink "$overlay_share/splash") != "$release_before" ]] &&
+    grep -Fqx "updated: $interruption" "$overlay_share/splash/ui/greeter.qml" ||
+    fail "the next run does not finish an interrupted switch: $interruption"
+  [[ $(readlink "$overlay_share/splash.d/previous") == "${release_before#splash.d/}" && -d $overlay_share/$release_before ]] ||
+    fail "an interrupted switch loses the release it replaced: $interruption" "$(ls -l "$overlay_share/splash.d")"
+  [[ ! -e $overlay_share/splash.d/pending ]] &&
+    (( $(find "$overlay_share/splash.d" -mindepth 1 -maxdepth 1 -type d | wc -l) == releases_before + 1 )) ||
+    fail "a finished switch keeps its record, or deletes a release: $interruption" "$(ls -l "$overlay_share/splash.d")"
+done
+pass "an interrupted switch is finished by the next run without losing the release it replaced"
+
+# A drop-in change is reloaded even when the reload failed, or the run stopped
+# right after the last drop-in was written: the reload stays owed until done.
+for interruption in reload-fails after-last-drop-in; do
+  echo "# changed upstream: $interruption" >>"$fake_checkout/etc/systemd/system/greetd.service.d/10-omarchy-wait-drm.conf"
+  : >"$sudo_log"
+  if [[ $interruption == "reload-fails" ]]; then
+    fail_now='^systemctl daemon-reload$'
+    fail_after=''
+  else
+    fail_now=''
+    fail_after='^mv -fT -- .*/greetd\.service\.d/\.10-omarchy-overlay-wait-drm\.conf\.omarchy-new '
+  fi
+  if OMARCHY_TEST_SUDO_FAIL="$fail_now" OMARCHY_TEST_SUDO_FAIL_AFTER="$fail_after" \
+    OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup artifacts display-manager >"$test_tmp/reload-interrupted.out" 2>&1; then
+    fail "an interrupted drop-in update reports success: $interruption"
+  fi
+  rm -f "$sudo_log.fail-next"
+  grep -qx "# changed upstream: $interruption" "$wait_drm_unit" && [[ -e $overlay_share/daemon-reload-pending ]] ||
+    fail "a drop-in written without a reload is not marked as owing one: $interruption"
+  status_output=$(OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup status)
+  grep -q 'display-manager: update to the login screen unfinished' <<<"$status_output" ||
+    fail "status does not report an owed reload: $interruption" "$status_output"
+  : >"$sudo_log"
+  OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup artifacts display-manager >/dev/null
+  grep -qx 'systemctl daemon-reload' "$sudo_log" && [[ ! -e $overlay_share/daemon-reload-pending ]] ||
+    fail "the next run does not reload the drop-in it already wrote: $interruption" "$(<"$sudo_log")"
+done
+pass "a failed or interrupted reload of changed drop-ins is done by the next run"
+
+# A flush that fails stops the run before the step it guards: greetd keeps its
+# live release, a recorded switch or owed reload stays recorded, and the old
+# file stays in place, until a rerun retries.
+for failing_flush in release recorded-switch single-file reload-marker; do
+  release_before=$(readlink "$overlay_share/splash")
+  fail_now=''
+  fail_after=''
+  case "$failing_flush" in
+    release)
+      printf 'session: ["/usr/share/omarchy/default/splash/login-session"]\nupdated: flush\n' >"$splash_source/ui/greeter.qml"
+      fail_now="^sync -- [^ ]*/splash\\.d/[0-9]+ "
+      ;;
+    recorded-switch)
+      printf 'session: ["/usr/share/omarchy/default/splash/login-session"]\nupdated: recorded\n' >"$splash_source/ui/greeter.qml"
+      fail_after='^mv -fT -- .*/splash\.d/pending\.omarchy-new '
+      ;;
+    single-file)
+      echo "# changed upstream: $failing_flush" >>"$fake_checkout/etc/pam.d/omarchy-login"
+      fail_now='^sync -- .*/etc/pam\.d/\.omarchy-login\.omarchy-new$'
+      ;;
+    reload-marker)
+      echo "# changed upstream: $failing_flush" >>"$fake_checkout/etc/systemd/system/greetd.service.d/10-omarchy-wait-drm.conf"
+      fail_now='^sync -- .*/daemon-reload-pending '
+      ;;
+  esac
+  : >"$sudo_log"
+  if OMARCHY_TEST_SUDO_FAIL="$fail_now" OMARCHY_TEST_SUDO_FAIL_AFTER="$fail_after" \
+    OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup artifacts display-manager >"$test_tmp/flush-failed.out" 2>&1; then
+    fail "a failed flush reports success: $failing_flush"
+  fi
+  rm -f "$sudo_log.fail-next"
+  [[ $(readlink "$overlay_share/splash") == "$release_before" && -x $overlay_share/splash/greeter ]] ||
+    fail "a failed flush moves greetd off its live release: $failing_flush"
+  [[ $(<"$active_record") == "$transaction_id" ]] || fail "a failed flush changes the rollback transaction: $failing_flush"
+  case "$failing_flush" in
+    release)
+      [[ ! -e $overlay_share/splash.d/pending ]] || fail "a release that is not on disk is recorded for switching"
+      ;;
+    recorded-switch)
+      [[ -L $overlay_share/splash.d/pending ]] || fail "a recorded switch is lost when its flush fails"
+      ;;
+    single-file)
+      if grep -qx "# changed upstream: $failing_flush" "$system_root/etc/pam.d/omarchy-login"; then
+        fail "a file that is not on disk replaces the old one"
+      fi
+      ;;
+    reload-marker)
+      if grep -qx "# changed upstream: $failing_flush" "$wait_drm_unit"; then
+        fail "a drop-in changes before its owed reload is on disk"
+      fi
+      ;;
+  esac
+  : >"$sudo_log"
+  OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup artifacts display-manager >/dev/null
+  case "$failing_flush" in
+    release|recorded-switch)
+      [[ $(readlink "$overlay_share/splash") != "$release_before" && $(readlink "$overlay_share/splash.d/previous") == "${release_before#splash.d/}" &&
+        ! -e $overlay_share/splash.d/pending ]] || fail "a rerun does not finish the switch after a failed flush: $failing_flush"
+      ;;
+    single-file)
+      grep -qx "# changed upstream: $failing_flush" "$system_root/etc/pam.d/omarchy-login" ||
+        fail "a rerun does not replace the file after a failed flush"
+      ;;
+    reload-marker)
+      grep -qx "# changed upstream: $failing_flush" "$wait_drm_unit" && grep -qx 'systemctl daemon-reload' "$sudo_log" &&
+        [[ ! -e $overlay_share/daemon-reload-pending ]] || fail "a rerun does not write and reload the drop-in after a failed flush"
+      ;;
+  esac
+done
+pass "a failed flush stops before the step it guards, and a rerun completes it"
+
+# Retire the future path again and simulate the intervening release overwriting it.
+cp "$test_tmp/setup-before-rejection" "$fake_checkout/bin/omarchy-overlay-setup"
 echo 'updated future config' >"$system_root/etc/sddm.conf.d/future.conf"
 cp "$transaction_dir/inventory" "$test_tmp/inventory.saved"
 for bad_inventory in unknown-version unsafe-path duplicate-path; do
@@ -959,75 +1618,381 @@ for bad_inventory in unknown-version unsafe-path duplicate-path; do
     duplicate-path) tail -n 1 "$test_tmp/inventory.saved" >>"$transaction_dir/inventory" ;;
   esac
   : >"$sudo_log"
-  if OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages sddm qt6-wayland" run_setup display-manager-rollback >/dev/null 2>&1; then
+  if OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup display-manager-rollback >/dev/null 2>&1; then
     fail "rollback accepts $bad_inventory"
   fi
   [[ ! -s $sudo_log ]] || fail "invalid inventory causes privileged work"
 done
 cp "$test_tmp/inventory.saved" "$transaction_dir/inventory"
-[[ $(<"$active_record") == "$transaction_id" ]] || fail "an idempotent display-manager rerun replaces its original baseline"
-(( $(find "$test_home/.local/state/omarchy/dev-setup-desktop/display-manager/transactions" -mindepth 1 -maxdepth 1 -type d | wc -l) == 1 )) ||
-  fail "an idempotent display-manager rerun creates a second transaction"
-[[ ! -e $system_root/var/lib/sddm/state.conf ]] ||
-  fail "display-manager artifact reconciliation recreates deleted SDDM runtime state"
-[[ $(<"$systemctl_state") == $'sddm=disabled\ndefault=custom.target' ]] ||
-  fail "display-manager artifact reconciliation changes service or default-target state" "$(<"$systemctl_state")"
-if grep -q 'systemctl enable\|systemctl set-default' "$sudo_log"; then
-  fail "display-manager artifact reconciliation invokes service-state changes" "$(<"$sudo_log")"
-fi
-pass "display-manager artifact reconciliation preserves rollback, runtime, service, and target state"
+pass "rollback refuses an inventory it cannot trust before any privileged work"
 
+# --- SDDM, which the recorded state logs in with, cannot take the login back
+# (removed since the switch). greetd keeps the login with everything it runs
+# from, and the rollback stays active and recorded, ready to retry.
 : >"$sudo_log"
-printf 'sddm=enabled\ndefault=graphical.target\n' >"$systemctl_state"
-printf 'invalid descriptor\n' >"$system_root/etc/omarchy/installation.conf"
-rollback_output=$(OMARCHY_TEST_INSTALLED_PACKAGES='' run_setup display-manager-rollback 2>&1)
-grep -qx 'host future config' "$system_root/etc/sddm.conf.d/future.conf" || fail "rollback loses a retired path's original backup"
-grep -qx "systemctl disable sddm.service" "$sudo_log" ||
-  fail "rollback restores SDDM's disabled state" "$(<"$sudo_log")"
+printf 'sddm=missing\ngreetd=enabled\ndefault=graphical.target\n' >"$systemctl_state"
+cp "$system_root/etc/omarchy/installation.conf" "$test_tmp/ledger-before-rollback"
+if OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup display-manager-rollback >"$test_tmp/failed-rollback.out" 2>&1; then
+  fail "rollback succeeds although SDDM could not take the login back" "$(<"$test_tmp/failed-rollback.out")"
+fi
+grep -q 'SDDM did not take the login back' "$test_tmp/failed-rollback.out" &&
+  grep -q "run 'omarchy overlay setup display-manager-rollback' again" "$test_tmp/failed-rollback.out" ||
+  fail "a failed rollback does not say what failed and how to retry" "$(<"$test_tmp/failed-rollback.out")"
+[[ $(<"$active_record") == "$transaction_id" && ! -e $transaction_dir/rolled-back-at ]] ||
+  fail "a failed rollback consumes its transaction"
+cmp -s "$test_tmp/ledger-before-rollback" "$system_root/etc/omarchy/installation.conf" ||
+  fail "a failed rollback changes the stage ledger"
+[[ $(readlink "$system_root/etc/systemd/system/display-manager.service") == */greetd.service ]] &&
+  grep -qx 'greetd=enabled' "$systemctl_state" ||
+  fail "a failed rollback takes the login from greetd" "$(<"$systemctl_state")"
+grep -qx "command = \"/usr/local/share/omarchy-overlay/splash/greeter $(id -un)\"" "$greetd_config" &&
+  [[ -x $overlay_share/splash/greeter && -f $system_root/etc/pam.d/omarchy-login && -f $wait_drm_unit ]] ||
+  fail "a failed rollback removes what greetd's login screen runs from"
+if grep -q 'systemctl disable\|systemctl set-default\|^rm \|^cp ' "$sudo_log"; then
+  fail "a failed rollback changes anything after SDDM failed" "$(<"$sudo_log")"
+fi
+pass "a rollback SDDM cannot take over leaves greetd's login in place and stays active to retry"
+
+# SDDM is back. A restored file that cannot be flushed stops the rollback
+# before it is marked done, with the transaction and ledger as they were. The
+# directory it restores into keeps its own mode, even when probing it fails.
+chmod 0750 "$system_root/etc/greetd"
+: >"$sudo_log"
+printf 'sddm=disabled\ngreetd=enabled\ndefault=graphical.target\n' >"$systemctl_state"
+if OMARCHY_TEST_SUDO_FAIL='^sh -c .* directory [^ ]*/etc/greetd$' OMARCHY_TEST_INSTALLED_PACKAGES='' \
+  run_setup display-manager-rollback >"$test_tmp/parent-probe.out" 2>&1; then
+  fail "a rollback whose parent probe failed reports success"
+fi
+[[ $(stat -c %a "$system_root/etc/greetd") == "750" && $(<"$active_record") == "$transaction_id" ]] &&
+  grep -qx "command = \"/usr/local/share/omarchy-overlay/splash/greeter $(id -un)\"" "$greetd_config" ||
+  fail "a failed parent probe changes the directory, the file, or the transaction" "$(<"$test_tmp/parent-probe.out")"
+pass "a privileged probe that cannot run stops setup and rollback before they write"
+if OMARCHY_TEST_SUDO_FAIL='^sync -- [^ ]*/etc/greetd/\.config\.toml\.omarchy-restore$' OMARCHY_TEST_INSTALLED_PACKAGES='' \
+  run_setup display-manager-rollback >"$test_tmp/rollback-flush.out" 2>&1; then
+  fail "a rollback whose restored file is not on disk reports success"
+fi
+[[ $(<"$active_record") == "$transaction_id" && ! -e $transaction_dir/rolled-back-at ]] &&
+  cmp -s "$test_tmp/ledger-before-rollback" "$system_root/etc/omarchy/installation.conf" ||
+  fail "a rollback whose restored file is not on disk is marked done"
+grep -qx "command = \"/usr/local/share/omarchy-overlay/splash/greeter $(id -un)\"" "$greetd_config" ||
+  fail "a restored copy that is not on disk replaces the live file" "$(<"$greetd_config")"
+pass "a failed flush of a restored file keeps the rollback active"
+
+# The same rollback is retried and restores everything, but the flush of the
+# ledger's directory after its rename fails: the new ledger is visible but not
+# known to be on disk. The active record stays, so the retry closes it.
+: >"$sudo_log"
+printf 'sddm=disabled\ngreetd=enabled\ndefault=graphical.target\n' >"$systemctl_state"
+state_root="$test_home/.local/state/omarchy/dev-setup-desktop/display-manager"
+if rollback_output=$(OMARCHY_TEST_SUDO_FAIL='^sync -- [^ ]*/etc/omarchy [^ ]*/etc$' OMARCHY_TEST_INSTALLED_PACKAGES='' \
+  run_setup display-manager-rollback 2>&1); then
+  fail "a rollback whose ledger is not on disk reports success" "$rollback_output"
+fi
+assert_log_order "rollback restores a file through a flushed copy renamed into place" \
+  "^cp -aT .*/backup/0 $system_root/etc/greetd/.config.toml.omarchy-restore\$" \
+  "^sync -- $system_root/etc/greetd/.config.toml.omarchy-restore\$" \
+  "^mv -fT -- $system_root/etc/greetd/.config.toml.omarchy-restore $system_root/etc/greetd/config.toml\$" \
+  "^sync -- $system_root/etc/greetd\$"
+grep -Eq '^sync -- .*/transactions/[0-9]+/rolled-back-at ' "$sync_log" ||
+  fail "rollback does not flush its completion record" "$(<"$sync_log")"
+[[ $(stat -c %a "$system_root/etc/greetd") == "750" ]] ||
+  fail "rollback changes the mode of a directory it restores into" "$(stat -c %a "$system_root/etc/greetd")"
+assert_log_order "the display manager the next boot uses is on disk before greetd's files go" \
+  "^systemctl disable greetd.service\$" \
+  "^sync -f -- $system_root/etc/systemd/system\$" \
+  "^rm -rf -- "
+enable_line=$(grep -nx 'systemctl enable --force sddm.service' "$sudo_log" | cut -d: -f1 || true)
+disable_line=$(grep -nx 'systemctl disable greetd.service' "$sudo_log" | cut -d: -f1 || true)
+first_restore_line=$(grep -n '^rm -rf -- ' "$sudo_log" | head -n 1 | cut -d: -f1 || true)
+[[ -n $enable_line && -n $disable_line && -n $first_restore_line ]] && (( enable_line < disable_line && disable_line < first_restore_line )) ||
+  fail "rollback gives the alias to SDDM before greetd lets go, and both before greetd's files go" "$(<"$sudo_log")"
+[[ $(readlink "$system_root/etc/systemd/system/display-manager.service") == */sddm.service ]] ||
+  fail "rollback leaves SDDM the display manager for the next boot"
 grep -qx "systemctl set-default multi-user.target" "$sudo_log" ||
   fail "rollback restores the prior default target" "$(<"$sudo_log")"
-grep -qx 'original theme config' "$system_root/etc/sddm.conf.d/10-theme.conf" ||
-  fail "rollback restores the original SDDM config"
-grep -qx 'original autologin' "$system_root/etc/sddm.conf.d/autologin.conf" ||
-  fail "rollback restores the original autologin policy"
-grep -qx 'original theme asset' "$system_root/usr/share/sddm/themes/omarchy/original.qml" ||
-  fail "rollback restores the original SDDM theme directory"
-grep -qx 'original state' "$system_root/var/lib/sddm/state.conf" ||
-  fail "rollback restores the original SDDM state"
+grep -qx 'package greetd config' "$greetd_config" || fail "rollback restores greetd's own configuration"
+[[ ! -e $overlay_share/splash && ! -e $overlay_share/splash.d && ! -e $overlay_share/login-colors && ! -e $system_root/etc/pam.d/omarchy-login && ! -e $grant ]] ||
+  fail "rollback leaves the login screen, its PAM service, or its grant behind"
+[[ ! -e $overlay_share/login-recover && ! -e $overlay_share/wait-drm && ! -e $wait_drm_unit &&
+  ! -e $system_root/etc/systemd/system/systemd-suspend.service.d/10-omarchy-overlay-login-recover.conf ]] ||
+  fail "rollback leaves the recovery and wait-for-GPU helpers or drop-ins behind"
+grep -qx 'systemctl daemon-reload' "$sudo_log" || fail "rollback does not reload systemd after removing its drop-ins" "$(<"$sudo_log")"
+grep -qx 'host future config' "$system_root/etc/sddm.conf.d/future.conf" || fail "rollback loses a retired path's original backup"
+cmp -s "$test_tmp/sddm-autologin.saved" "$system_root/etc/sddm.conf.d/autologin.conf" ||
+  fail "rollback loses SDDM's autologin"
 [[ ! -e $system_root/usr/local/share/wayland-sessions/omarchy.desktop ]] ||
   fail "rollback removes a session entry that was absent before setup"
-[[ ! -e $active_record ]] || fail "a completed rollback remains active"
-grep -qx 'invalid descriptor' "$system_root/etc/omarchy/installation.conf" ||
-  fail "rollback rewrites an invalid installation descriptor"
-grep -q 'invalid installation descriptor was left unchanged' <<<"$rollback_output" ||
-  fail "rollback does not report the descriptor it could not repair" "$rollback_output"
-grep -q 'retained packages: sddm qt6-wayland' <<<"$rollback_output" ||
-  fail "rollback states its conservative package-retention boundary" "$rollback_output"
-pass "display-manager rollback survives an invalid descriptor and restores the host state"
+[[ $(<"$active_record") == "$transaction_id" && -f $transaction_dir/rolled-back-at ]] &&
+  grep -qx 'OMARCHY_DESKTOP_STAGES=core,link,config' "$system_root/etc/omarchy/installation.conf" ||
+  fail "a rollback whose ledger is not on disk drops its active record" "$(<"$system_root/etc/omarchy/installation.conf")"
+status_output=$(OMARCHY_TEST_INSTALLED_PACKAGES='' run_setup status)
+grep -q "display-manager-rollback: transaction $transaction_id restored but not closed" <<<"$status_output" ||
+  fail "status does not report a restored rollback that is not closed" "$status_output"
+: >"$sudo_log"
+if OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup display-manager >"$test_tmp/during-close.out" 2>&1; then
+  fail "setup runs while a rollback has not closed"
+fi
+grep -q 'has not finished closing' "$test_tmp/during-close.out" && [[ ! -s $sudo_log ]] ||
+  fail "setup during an unclosed rollback does not refuse before changes" "$(<"$test_tmp/during-close.out")"
+pass "a restored rollback keeps its active record until its ledger is on disk, and nothing else may run"
 
-# --- Rollback still restores its files and target, consumes the transaction,
-# and reports the service-state problem if SDDM was removed out of band.
+# A stage reader that fails is not a ledger without the stage: the close stops
+# with the transaction open, and the ledger as it was.
+cp "$system_root/etc/omarchy/installation.conf" "$test_tmp/ledger-during-close"
+cp "$fake_checkout/bin/omarchy-overlay-stages" "$test_tmp/overlay-stages.saved"
+printf '#!/bin/bash\necho "stage reader unavailable" >&2\nexit 1\n' >"$fake_checkout/bin/omarchy-overlay-stages"
+if OMARCHY_TEST_INSTALLED_PACKAGES='' run_setup display-manager-rollback >"$test_tmp/close-reader.out" 2>&1; then
+  fail "closing a rollback succeeds although its ledger could not be read" "$(<"$test_tmp/close-reader.out")"
+fi
+cp "$test_tmp/overlay-stages.saved" "$fake_checkout/bin/omarchy-overlay-stages"
+grep -q 'could not be read, or is invalid; the rollback stays open' "$test_tmp/close-reader.out" &&
+  [[ $(<"$active_record") == "$transaction_id" ]] && cmp -s "$test_tmp/ledger-during-close" "$system_root/etc/omarchy/installation.conf" ||
+  fail "a ledger that could not be read closes the rollback or changes the ledger" "$(<"$test_tmp/close-reader.out")"
+pass "a stage reader that fails keeps the rollback open"
+
+# Closing writes the ledger from a conditional caller: a ledger that does not
+# render completely is never published, and the active record stays.
+cp "$system_root/etc/omarchy/installation.conf" "$test_tmp/ledger-during-close"
+cp "$fake_checkout/bin/omarchy-overlay-setup" "$test_tmp/setup-before-render-failure"
+sed -i '/^render_recorded_stages() {/a printf "OMARCHY_INSTALLATION=desktop_overlay\\n"; return 1' "$fake_checkout/bin/omarchy-overlay-setup"
+if OMARCHY_TEST_INSTALLED_PACKAGES='' run_setup display-manager-rollback >"$test_tmp/close-render.out" 2>&1; then
+  fail "closing a rollback publishes a ledger that did not render" "$(<"$test_tmp/close-render.out")"
+fi
+cp "$test_tmp/setup-before-render-failure" "$fake_checkout/bin/omarchy-overlay-setup"
+cmp -s "$test_tmp/ledger-during-close" "$system_root/etc/omarchy/installation.conf" && [[ -f $active_record ]] ||
+  fail "a ledger that did not render replaces the ledger or closes the rollback" "$(<"$system_root/etc/omarchy/installation.conf")"
+pass "closing a rollback never publishes a ledger that did not render"
+
+# The retry only closes: it publishes the ledger again, rename and directory
+# flush both, before the active record goes, and restores nothing twice.
+: >"$sudo_log"
+rollback_output=$(OMARCHY_TEST_INSTALLED_PACKAGES='' run_setup display-manager-rollback 2>&1)
+grep -q "transaction $transaction_id is restored; closing it" <<<"$rollback_output" ||
+  fail "a retry does not close the restored rollback" "$rollback_output"
+if grep -q '^systemctl \|^rm \|^cp ' "$sudo_log"; then
+  fail "closing a restored rollback changes services or files again" "$(<"$sudo_log")"
+fi
+assert_log_order "closing republishes the ledger durably" \
+  "^mv -fT -- $system_root/etc/omarchy/.installation.conf.omarchy-new $system_root/etc/omarchy/installation.conf\$" \
+  "^sync -- $system_root/etc/omarchy $system_root/etc\$"
+[[ ! -e $active_record ]] && grep -qx 'OMARCHY_DESKTOP_STAGES=core,link,config' "$system_root/etc/omarchy/installation.conf" ||
+  fail "closing a rollback does not remove its active record" "$(<"$system_root/etc/omarchy/installation.conf")"
+grep -q 'retained packages: greetd' <<<"$rollback_output" ||
+  fail "rollback states its conservative package-retention boundary" "$rollback_output"
+pass "display-manager rollback gives the next boot back to SDDM, and a retry closes it only after its ledger is on disk"
+
+# --- With nothing of SDDM's to carry over, greetd signs in the overlay's owner
+# without autologin. Rollback still restores its files and target, consumes the
+# transaction, and reports the service-state problem if greetd was removed out
+# of band.
 reset_run
-cp "$ROOT/bin/omarchy-overlay-setup" "$fake_checkout/bin/omarchy-overlay-setup"
 printf '[omarchy]\nServer = x\n' >"$pacman_conf"
 seed_display_manager_prerequisites
-printf 'sddm=disabled\ndefault=multi-user.target\n' >"$systemctl_state"
+printf 'sddm=missing\ngreetd=disabled\ndefault=multi-user.target\n' >"$systemctl_state"
+# A rollback baseline that cannot be flushed is never made active, and nothing
+# it would undo is changed.
+# Its records are flushed only once they can all be listed.
+for baseline_failure in flush listing; do
+  if [[ $baseline_failure == "flush" ]]; then
+    sync_fail='^sync -- .*/display-manager/transactions/[.][0-9]+[.]partial/'
+    find_fail=''
+  else
+    sync_fail=''
+    find_fail='-maxdepth 1'
+  fi
+  if OMARCHY_TEST_SYNC_FAIL="$sync_fail" OMARCHY_TEST_FIND_FAIL="$find_fail" OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages" \
+    run_setup display-manager >"$test_tmp/baseline-flush.out" 2>&1; then
+    fail "setup proceeds with a rollback baseline that is not on disk: $baseline_failure"
+  fi
+  [[ ! -e $test_home/.local/state/omarchy/dev-setup-desktop/display-manager/active && ! -e $system_root/usr/local/share/omarchy-overlay &&
+    ! -e $system_root/usr/local/share/wayland-sessions/omarchy.desktop ]] && grep -qx 'greetd=disabled' "$systemctl_state" ||
+    fail "a rollback baseline that is not on disk is made active or followed by changes: $baseline_failure"
+done
 OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages" run_setup display-manager >/dev/null
-legacy_active="$test_home/.local/state/omarchy/dev-setup-desktop/display-manager/active"
-legacy_transaction=$(<"$legacy_active")
-rm "$test_home/.local/state/omarchy/dev-setup-desktop/display-manager/transactions/$legacy_transaction/inventory"
-sed -i '/^display_manager_paths=(/a display_manager_paths=("${display_manager_paths[1]}" "${display_manager_paths[0]}" "${display_manager_paths[@]:2}")' "$fake_checkout/bin/omarchy-overlay-setup"
-grep -qx 'Session=omarchy.desktop' "$system_root/var/lib/sddm/state.conf" ||
-  fail "display-manager does not seed the Omarchy session when SDDM runtime state is absent"
-printf 'sddm=missing\ndefault=graphical.target\n' >"$systemctl_state"
-rollback_output=$(OMARCHY_TEST_INSTALLED_PACKAGES='' run_setup display-manager-rollback 2>&1)
-grep -q "Warning: could not restore SDDM's disabled state" <<<"$rollback_output" ||
-  fail "rollback does not report a missing SDDM unit" "$rollback_output"
+[[ -f $test_home/.local/state/omarchy/dev-setup-desktop/display-manager/active ]] ||
+  fail "a rerun after a failed baseline flush does not record its transaction"
+grep -qx "command = \"/usr/local/share/omarchy-overlay/splash/greeter $(id -un)\"" "$system_root/etc/greetd/config.toml" ||
+  fail "greetd does not sign in the overlay's owner where SDDM named nobody" "$(<"$system_root/etc/greetd/config.toml")"
+if grep -q '^\[initial_session\]' "$system_root/etc/greetd/config.toml"; then
+  fail "greetd turns on autologin that SDDM never had" "$(<"$system_root/etc/greetd/config.toml")"
+fi
+if grep -q 'systemctl.*sddm' "$sudo_log"; then
+  fail "display-manager touches an SDDM that is not installed" "$(<"$sudo_log")"
+fi
+# A greetd that stays enabled keeps its files: disabling it failed, not merely
+# found nothing to disable.
+if OMARCHY_TEST_SUDO_FAIL='^systemctl disable greetd' OMARCHY_TEST_INSTALLED_PACKAGES='' \
+  run_setup display-manager-rollback >"$test_tmp/greetd-stays.out" 2>&1; then
+  fail "rollback completes while greetd stays enabled" "$(<"$test_tmp/greetd-stays.out")"
+fi
+grep -q 'greetd is still enabled' "$test_tmp/greetd-stays.out" &&
+  [[ -f $test_home/.local/state/omarchy/dev-setup-desktop/display-manager/active && -x $system_root/usr/local/share/omarchy-overlay/splash/greeter ]] ||
+  fail "rollback removes the login screen of a greetd it could not disable" "$(<"$test_tmp/greetd-stays.out")"
+# A greetd whose state systemctl cannot report keeps its files too.
+if OMARCHY_TEST_SYSTEMCTL_PROBE_FAIL=greetd.service OMARCHY_TEST_INSTALLED_PACKAGES='' \
+  run_setup display-manager-rollback >"$test_tmp/greetd-unknown.out" 2>&1; then
+  fail "rollback completes although systemctl could not report greetd's state"
+fi
+[[ -f $test_home/.local/state/omarchy/dev-setup-desktop/display-manager/active && -x $system_root/usr/local/share/omarchy-overlay/splash/greeter ]] ||
+  fail "rollback removes the login screen of a greetd whose state it could not read" "$(<"$test_tmp/greetd-unknown.out")"
+printf 'sddm=missing\ngreetd=missing\ndefault=graphical.target\n' >"$systemctl_state"
+state_root="$test_home/.local/state/omarchy/dev-setup-desktop/display-manager"
+ledger="$system_root/etc/omarchy/installation.conf"
+# A valid ledger that cannot be read keeps the restored rollback open.
+chmod 000 "$ledger"
+if rollback_output=$(OMARCHY_TEST_INSTALLED_PACKAGES='' run_setup display-manager-rollback 2>&1); then
+  fail "a rollback closes although its ledger could not be read" "$rollback_output"
+fi
+chmod 0644 "$ledger"
+grep -q 'could not be read, or is invalid; the rollback stays open' <<<"$rollback_output" &&
+  [[ -f $state_root/active && -f $state_root/transactions/$(<"$state_root/active")/rolled-back-at ]] &&
+  grep -q 'OMARCHY_DESKTOP_STAGES=.*display-manager' "$ledger" ||
+  fail "a ledger that could not be read closes the rollback or changes the ledger" "$rollback_output"
+grep -q "Warning: could not disable greetd" <<<"$rollback_output" ||
+  fail "rollback does not report a missing greetd unit" "$rollback_output"
+# Readable again, the retry closes; its last step, flushing the removal of the
+# active record, fails. Everything else is done and on disk, so the next retry
+# has nothing to do but that flush.
+if rollback_output=$(OMARCHY_TEST_SYNC_FAIL="^sync -- $state_root\$" OMARCHY_TEST_INSTALLED_PACKAGES='' \
+  run_setup display-manager-rollback 2>&1); then
+  fail "a rollback whose last flush failed reports success" "$rollback_output"
+fi
+grep -q 'is restored; closing it' <<<"$rollback_output" && grep -qx 'OMARCHY_DESKTOP_STAGES=core,link,config' "$ledger" ||
+  fail "the retry after the ledger became readable does not close the rollback" "$rollback_output"
+# Before that flush, a ledger that cannot be read is no confirmation that
+# nothing is left to do.
+chmod 000 "$ledger"
+if OMARCHY_TEST_INSTALLED_PACKAGES='' run_setup display-manager-rollback >"$test_tmp/no-active-unreadable.out" 2>&1; then
+  fail "a rollback with no active record takes an unreadable ledger for a closed one"
+fi
+chmod 0644 "$ledger"
+grep -q 'could not be read, or is invalid' "$test_tmp/no-active-unreadable.out" ||
+  fail "an unreadable ledger with no active record is not reported" "$(<"$test_tmp/no-active-unreadable.out")"
+: >"$sudo_log"
+: >"$sync_log"
+retry_output=$(OMARCHY_TEST_INSTALLED_PACKAGES='' run_setup display-manager-rollback 2>&1) ||
+  fail "a retry after the last flush failed does not succeed" "$retry_output"
+grep -q 'nothing to roll back' <<<"$retry_output" && grep -qx "sync -- $state_root" "$sync_log" ||
+  fail "a retry after the last flush failed does not flush the state directory" "$retry_output"
+if grep -q '^systemctl \|^rm \|^cp \|^install \|^mv ' "$sudo_log"; then
+  fail "a retry after the last flush failed writes anything else" "$(<"$sudo_log")"
+fi
 grep -qx 'default=multi-user.target' "$systemctl_state" ||
-  fail "a missing SDDM unit prevents rollback from restoring the default target" "$(<"$systemctl_state")"
+  fail "a missing greetd unit prevents rollback from restoring the default target" "$(<"$systemctl_state")"
 [[ ! -e $test_home/.local/state/omarchy/dev-setup-desktop/display-manager/active ]] ||
-  fail "a missing SDDM unit leaves the rollback transaction armed"
-pass "legacy rollback survives a reordered release and a missing SDDM unit"
+  fail "a missing greetd unit leaves the rollback transaction armed"
+pass "greetd signs in the owner when SDDM named nobody, and rollback tells a missing greetd from one it cannot disable"
+
+# --- An overlay still on the SDDM login an earlier release set up keeps it
+# through updates. Greetd is set up only after that SDDM login is rolled back,
+# which its own rollback still does as before.
+reset_run
+printf '[omarchy]\nServer = x\n' >"$pacman_conf"
+seed_registration core,link,config,session-entry,display-manager
+seed_config_prerequisites
+printf 'sddm=enabled\ngreetd=disabled\ndefault=graphical.target\n' >"$systemctl_state"
+mkdir -p \
+  "$system_root/etc/systemd/system" \
+  "$system_root/etc/sddm.conf.d" \
+  "$system_root/usr/share/sddm/themes/omarchy" \
+  "$system_root/var/lib/sddm" \
+  "$system_root/usr/local/share/wayland-sessions"
+ln -s /usr/lib/systemd/system/sddm.service "$system_root/etc/systemd/system/display-manager.service"
+echo 'omarchy sddm theme selection' >"$system_root/etc/sddm.conf.d/10-theme.conf"
+echo 'omarchy sddm greeter' >"$system_root/usr/share/sddm/themes/omarchy/Main.qml"
+printf '[Last]\nUser=%s\n' "$(id -un)" >"$system_root/var/lib/sddm/state.conf"
+cp "$fake_checkout/default/wayland-sessions/omarchy.desktop" "$system_root/usr/local/share/wayland-sessions/omarchy.desktop"
+# The SDDM release's transaction, from before its inventory was versioned:
+# SDDM disabled, multi-user boot, and none of its files present.
+legacy_id=1700000000000000000
+state_root="$test_home/.local/state/omarchy/dev-setup-desktop/display-manager"
+legacy_dir="$state_root/transactions/$legacy_id"
+mkdir -p "$legacy_dir/backup"
+printf 'disabled\n' >"$legacy_dir/sddm-enabled-before"
+printf 'multi-user.target\n' >"$legacy_dir/default-target-before"
+for index in 0 1 2 3 4 5 6 7; do
+  printf 'absent\n' >"$legacy_dir/path-$index-state"
+done
+printf '%s\n' "$legacy_id" >"$state_root/active"
+
+OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup artifacts --check display-manager >/dev/null ||
+  fail "update preflight refuses the SDDM login an earlier release set up"
+[[ ! -s $sudo_log ]] || fail "update preflight on an SDDM-era login changes host state" "$(<"$sudo_log")"
+legacy_output=$(OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup artifacts display-manager)
+grep -q 'leaves as it is: the SDDM login an earlier release set up' <<<"$legacy_output" &&
+  grep -q 'omarchy overlay setup display-manager' <<<"$legacy_output" ||
+  fail "update does not say how to switch an SDDM-era login to greetd" "$legacy_output"
+if grep -q 'greetd\|systemctl\|omarchy-overlay\|sddm' "$sudo_log"; then
+  fail "update changes an SDDM-era login" "$(<"$sudo_log")"
+fi
+[[ ! -e $system_root/etc/greetd/config.toml && ! -e $system_root/usr/local/share/omarchy-overlay && ! -e $legacy_dir/inventory ]] ||
+  fail "update installs greetd's login screen or rewrites the SDDM transaction"
+: >"$sudo_log"
+OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages" run_setup packages core display-manager >/dev/null
+grep -qx 'pacman -Syu --needed --noconfirm' "$sudo_log" ||
+  fail "update package reconciliation installs greetd for an SDDM-era login" "$(<"$sudo_log")"
+status_output=$(OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup status)
+grep -q 'display-manager: SDDM login from an earlier release, still in use' <<<"$status_output" ||
+  fail "status does not report an SDDM-era login that needs the stage rerun" "$status_output"
+pass "updates leave the SDDM login an earlier release set up working, and say how to switch"
+
+# Setting up greetd over it is refused before anything changes: the SDDM
+# login is rolled back first, by its own rollback.
+: >"$sudo_log"
+cp "$system_root/etc/omarchy/installation.conf" "$test_tmp/legacy-ledger"
+if OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup display-manager >"$test_tmp/legacy-refused.out" 2>&1; then
+  fail "greetd setup goes ahead over an earlier release's SDDM login"
+fi
+grep -q "still has the SDDM login an earlier release set up (transaction $legacy_id)" "$test_tmp/legacy-refused.out" &&
+  grep -q 'omarchy overlay setup display-manager-rollback' "$test_tmp/legacy-refused.out" ||
+  fail "the refusal does not say to roll the SDDM login back first" "$(<"$test_tmp/legacy-refused.out")"
+[[ ! -s $sudo_log && $(<"$state_root/active") == "$legacy_id" && ! -e $system_root/etc/greetd/config.toml &&
+  ! -e $system_root/usr/local/share/omarchy-overlay ]] && cmp -s "$test_tmp/legacy-ledger" "$system_root/etc/omarchy/installation.conf" &&
+  [[ $(find "$state_root/transactions" -mindepth 1 -maxdepth 1 | wc -l) == 1 ]] ||
+  fail "a refused greetd setup changes the host or the transactions" "$(<"$sudo_log")"
+pass "greetd setup is refused over an earlier release's SDDM login, before any change"
+
+# The SDDM stage is rolled back as before. Its ledger is malformed here, so the
+# restored rollback stays open; repairing the ledger is allowed meanwhile, and
+# the next rollback closes it.
+printf 'invalid descriptor\n' >"$system_root/etc/omarchy/installation.conf"
+: >"$sudo_log"
+if rollback_output=$(OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup display-manager-rollback 2>&1); then
+  fail "a rollback closes over a malformed ledger" "$rollback_output"
+fi
+grep -qx 'systemctl disable sddm.service' "$sudo_log" && grep -qx 'systemctl set-default multi-user.target' "$sudo_log" ||
+  fail "the SDDM transaction does not restore its own service and target" "$(<"$sudo_log")"
+[[ ! -e $system_root/etc/sddm.conf.d/10-theme.conf && ! -e $system_root/usr/share/sddm/themes/omarchy &&
+  ! -e $system_root/var/lib/sddm/state.conf && ! -e $system_root/usr/local/share/wayland-sessions/omarchy.desktop ]] ||
+  fail "the SDDM transaction does not restore its frozen paths"
+[[ $(<"$state_root/active") == "$legacy_id" && -f $legacy_dir/rolled-back-at ]] && grep -qx 'invalid descriptor' "$system_root/etc/omarchy/installation.conf" &&
+  grep -q "register --repair" <<<"$rollback_output" ||
+  fail "a malformed ledger closes the rollback, or the error gives no repair path" "$rollback_output"
+OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup register --repair core link config >"$test_tmp/repair-during-close.out" 2>&1 ||
+  fail "the ledger cannot be repaired while a rollback waits for it" "$(<"$test_tmp/repair-during-close.out")"
+rollback_output=$(OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup display-manager-rollback 2>&1)
+grep -q "transaction $legacy_id is restored; closing it" <<<"$rollback_output" ||
+  fail "the rollback does not close once its ledger is repaired" "$rollback_output"
+[[ ! -e $state_root/active ]] || fail "the SDDM transaction stays armed after its rollback"
+if grep -q 'OMARCHY_DESKTOP_STAGES=.*display-manager' "$system_root/etc/omarchy/installation.conf"; then
+  fail "the SDDM transaction's rollback still records display-manager"
+fi
+grep -q 'retained packages: sddm qt6-wayland' <<<"$rollback_output" ||
+  fail "the SDDM transaction's rollback states its package boundary" "$rollback_output"
+pass "the SDDM-era stage is rolled back through its frozen path mapping, as before"
+
+# Then greetd sets up from the state before the SDDM stage, and rolls back to it.
+: >"$sudo_log"
+OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup display-manager >/dev/null
+greetd_id=$(<"$state_root/active")
+[[ $greetd_id != "$legacy_id" && $(<"$state_root/transactions/$greetd_id/sddm-enabled-before") == "disabled" ]] &&
+  [[ $(<"$state_root/transactions/$greetd_id/default-target-before") == "multi-user.target" ]] ||
+  fail "greetd after an SDDM-era rollback does not record the state before the SDDM stage"
+rollback_output=$(OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup display-manager-rollback 2>&1)
+[[ ! -e $state_root/active && ! -e $system_root/usr/local/share/omarchy-overlay/splash ]] &&
+  grep -qx 'default=multi-user.target' "$systemctl_state" && grep -qx 'greetd=disabled' "$systemctl_state" ||
+  fail "greetd set up after an SDDM-era rollback does not roll back cleanly" "$rollback_output"
+pass "after the SDDM-era stage is rolled back, greetd sets up and rolls back on its own"
 
 # --- all: every stage in dependency order, repo missing from pacman.conf.
 reset_run
@@ -1039,12 +2004,12 @@ grep -q "cp -f $pacman_conf $pacman_conf.omarchy-overlay-setup." "$sudo_log" ||
   fail "pacman.conf is backed up before the repo is added" "$(<"$sudo_log")"
 grep -qx "pacman -Syu --needed hyprland foot quickshell ttf-jetbrains-mono-nerd-basic omarchy-keyring alsa-utils nautilus bluez grim brightnessctl" "$sudo_log" ||
   fail "all installs every package group in one transaction" "$(<"$sudo_log")"
-grep -qx "install -Dm644 $fake_checkout/default/wayland-sessions/omarchy.desktop $system_root/usr/local/share/wayland-sessions/omarchy.desktop" "$sudo_log" ||
+grep -qx "mv -fT -- $system_root/usr/local/share/wayland-sessions/.omarchy.desktop.omarchy-new $system_root/usr/local/share/wayland-sessions/omarchy.desktop" "$sudo_log" ||
   fail "the session entry lands in /usr/local/share/wayland-sessions" "$(<"$sudo_log")"
-if (( $(wc -l <"$sudo_log") != 11 )); then
-  fail "no direct sudo invocations happen beyond the expected eleven" "$(<"$sudo_log")"
+if (( $(wc -l <"$sudo_log") != 9 + 2 * published_file )); then
+  fail "no direct sudo invocations happen beyond the expected nine and two published files" "$(<"$sudo_log")"
 fi
-pass "direct sudo invocations are exactly the expected eleven (apply-lock's contract is its own)"
+pass "direct sudo invocations are exactly the expected ones (apply-lock's contract is its own)"
 
 grep -qx "tee $omarchy_conf" "$sudo_log" ||
   fail "the checkout is linked without the dev sudoers policy" "$(<"$sudo_log")"
@@ -1103,7 +2068,7 @@ fi
 if grep -q "wayland-sessions" "$sudo_log"; then
   fail "--no-session-entry skips the greeter entry" "$(<"$sudo_log")"
 fi
-if (( $(wc -l <"$sudo_log") != 8 )); then
+if (( $(wc -l <"$sudo_log") != 7 + published_file )); then
   fail "only sudo -v, pinned key setup, pacman, runtime link, and ledger write run as direct sudo invocations" "$(<"$sudo_log")"
 fi
 grep -qx "theme-set catppuccin headless=1" "$call_log" || fail "theme names are normalized like omarchy-theme-set" "$(<"$call_log")"

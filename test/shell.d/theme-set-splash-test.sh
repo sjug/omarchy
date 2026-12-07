@@ -17,6 +17,10 @@ colors_file="$test_tmp/home/.local/state/omarchy/current/theme/colors.toml"
 system_copy="$test_tmp/system-colors"
 call_log="$test_tmp/splash-colors.log"
 
+# The machine running the tests may itself be a desktop overlay, which takes
+# its own path below. Only the overlay cases name a descriptor.
+export OMARCHY_INSTALLATION_CONF_PATH="$test_tmp/no-installation.conf"
+
 cat >"$test_tmp/bin/omarchy-theme-set-splash-colors" <<'SH'
 #!/bin/bash
 printf '%s\n' "$*" >>"$TEST_CALL_LOG"
@@ -177,6 +181,47 @@ HOME="$test_tmp/home" \
   TEST_CALL_LOG="$call_log" \
   "$ROOT/bin/omarchy-theme-set-splash"
 assert_args "matching system colors and shutdown.png skip calling omarchy-theme-set-splash-colors" ""
+
+# A desktop overlay has no packaged writer and no shutdown icon. A theme switch
+# uses the passwordless grant its display-manager stage installs, and without
+# that grant does nothing rather than ask for a password.
+overlay_bin="$test_tmp/overlay-bin"
+mkdir -p "$overlay_bin"
+printf 'OMARCHY_INSTALLATION=desktop_overlay\nOMARCHY_DESKTOP_OWNER=%s\nOMARCHY_DESKTOP_STAGES=core\n' "$(id -un)" \
+  >"$test_tmp/overlay-installation.conf"
+printf '#!/bin/bash\nexit 1\n' >"$overlay_bin/pacman"
+cat >"$overlay_bin/sudo" <<'SH'
+#!/bin/bash
+printf 'sudo %s\n' "$*" >>"$TEST_CALL_LOG"
+if [[ $1 == "-n" && $2 == "-l" && ${TEST_OVERLAY_GRANT:-0} == "1" ]]; then
+  printf '    Options: !authenticate\n'
+fi
+SH
+printf '#!/bin/bash\nprintf "pkexec %%s\\n" "$*" >>"$TEST_CALL_LOG"\n' >"$overlay_bin/pkexec"
+chmod +x "$overlay_bin"/*
+
+run_overlay_splash() {
+  : >"$call_log"
+  HOME="$test_tmp/home" \
+    PATH="$overlay_bin:$test_tmp/bin:$ROOT/bin:$PATH" \
+    OMARCHY_INSTALLATION_CONF_PATH="$test_tmp/overlay-installation.conf" \
+    OMARCHY_SPLASH_COLORS_PATH="$system_copy" \
+    TEST_CALL_LOG="$call_log" \
+    TEST_OVERLAY_GRANT="$1" \
+    "$ROOT/bin/omarchy-theme-set-splash"
+}
+
+overlay_writer=/usr/local/share/omarchy-overlay/login-colors
+rm -f "$system_copy" "$test_tmp/shutdown.png"
+run_overlay_splash 0
+assert_args "an overlay without the login-colors grant only asks sudo whether it holds one" \
+  "sudo -n -l -l $overlay_writer 1a1b26 c0caf5 a8cd76 f7768e"
+run_overlay_splash 1
+assert_args "an overlay with the login-colors grant runs its root-owned writer without a prompt" \
+  "sudo -n -l -l $overlay_writer 1a1b26 c0caf5 a8cd76 f7768e"$'\n'"sudo -n $overlay_writer 1a1b26 c0caf5 a8cd76 f7768e"
+printf 'background=#1a1b26\nforeground=#c0caf5\naccent=#a8cd76\nerror=#f7768e\n' >"$system_copy"
+run_overlay_splash 1
+assert_args "an overlay whose login colors already match skips sudo without a shutdown icon" ""
 
 # Direct tests of omarchy-theme-set-splash-icon.
 icon_amber="$test_tmp/amber.png"

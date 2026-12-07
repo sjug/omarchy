@@ -1,0 +1,50 @@
+#!/bin/bash
+
+# The login screen's colors on a desktop overlay. The overlay's display-manager
+# stage installs a root-owned copy of this file at
+# /usr/local/share/omarchy-overlay/login-colors with a sudoers rule for the
+# overlay's owner and exactly four six-digit hex arguments, so a theme switch
+# (omarchy-theme-set-splash) recolors the login screen without a password, as
+# omarchy-theme-set-splash-colors does on a packaged install. Root only ever
+# runs that copy, never this file in the user-writable checkout.
+#
+# It writes the login screen's copy and nothing else: an overlay's boot chain
+# is the host's, so there is no boot splash credential on the ESP to write, and
+# no Plymouth to draw a shutdown icon.
+
+set -euo pipefail
+
+export PATH=/usr/bin:/bin
+
+SYSTEM_DIR=/var/lib/omarchy/login
+
+if (( EUID != 0 )); then
+  echo "login-colors: run this as root (through its sudoers rule)" >&2
+  exit 1
+fi
+
+if (( $# != 4 )); then
+  echo "Usage: login-colors <background> <foreground> <accent> <error>" >&2
+  exit 1
+fi
+
+# The same shape the sudoers rule spells out, checked again here.
+for color in "$@"; do
+  if [[ ! $color =~ ^[0-9a-f]{6}$ ]]; then
+    echo "login-colors: expected six lowercase hex digits, got '$color'" >&2
+    exit 1
+  fi
+done
+
+install -d -m 0755 -o root -g root "$SYSTEM_DIR"
+
+# Through a file beside it, so the greeter never reads half of it, replacing
+# whatever was there (a symlink included) rather than writing through it.
+staged=$(mktemp "$SYSTEM_DIR/.colors.XXXXXXXX")
+trap 'rm -f "$staged"' EXIT
+printf 'background=#%s\nforeground=#%s\naccent=#%s\nerror=#%s\n' "$@" >"$staged"
+chmod 0644 "$staged"
+# On disk before it replaces the old file, and its new name after.
+sync -- "$staged"
+mv -fT -- "$staged" "$SYSTEM_DIR/colors"
+sync -- "$SYSTEM_DIR"

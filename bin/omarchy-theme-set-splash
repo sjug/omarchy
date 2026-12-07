@@ -57,4 +57,20 @@ if [[ -f $SYSTEM_COPY && -f $SHUTDOWN_ICON && $(<"$SYSTEM_COPY") == "$expected" 
   exit 0
 fi
 
+# A desktop overlay has no packaged writer to escalate to, and no boot splash or
+# shutdown icon of Omarchy's. Its display-manager stage installs a root-owned
+# writer for the login screen's copy alone, with a passwordless grant for the
+# overlay's owner. Without that grant there is nothing to color here, and a
+# theme switch must not stop for a password.
+if [[ $(omarchy-installation-type --classify-only 2>/dev/null) == "desktop_overlay" ]]; then
+  overlay_writer=/usr/local/share/omarchy-overlay/login-colors
+  if [[ -f $SYSTEM_COPY && $(<"$SYSTEM_COPY") == "$expected" ]]; then
+    exit 0
+  elif sudo -n -l -l "$overlay_writer" "$background" "$foreground" "$accent" "$error" 2>/dev/null | grep -q '!authenticate'; then
+    exec sudo -n "$overlay_writer" "$background" "$foreground" "$accent" "$error"
+  else
+    exit 0
+  fi
+fi
+
 exec omarchy-theme-set-splash-colors "$background" "$foreground" "$accent" "$error"

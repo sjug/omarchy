@@ -32,6 +32,11 @@ fi
 
 config=$root/etc/greetd/config.toml
 splash=/usr/share/omarchy/default/splash
+# A desktop overlay has no /usr/share/omarchy: its display-manager stage keeps
+# root-owned copies of the login screen here instead (omarchy-overlay-setup).
+if [[ ! -e $root$splash/greeter && -e $root/usr/local/share/omarchy-overlay/splash/greeter ]]; then
+  splash=/usr/local/share/omarchy-overlay/splash
+fi
 username_pattern='^[a-z_][a-z0-9_-]*[$]?$'
 
 usage() {

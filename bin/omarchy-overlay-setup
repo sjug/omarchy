@@ -22,8 +22,8 @@ keeps ownership of boot, storage, disk security, and networking:
   - installs no display manager unless the display-manager stage is named
     explicitly; that stage is excluded from "all" and records a rollback
   - never installs the omarchy or omarchy-settings packages
-  - never enables system services except sddm.service in the explicit
-    display-manager stage
+  - never enables system services except greetd.service in the explicit
+    display-manager stage, which disables sddm.service in its place
 
 Setup stages print their package and file changes before acting and are
 idempotent. The rollback stage consumes its active transaction when complete:
@@ -60,19 +60,33 @@ idempotent. The rollback stage consumes its active transaction when complete:
   session-entry  Greeter session file under
                  /usr/local/share/wayland-sessions/. Explicit opt-in.
   display-manager
-                 Install and configure SDDM with Omarchy's Wayland greeter,
-                 authenticated login, and session entry; enable it for the
-                 next boot without starting it now. Explicit opt-in and never
-                 included in "all". Refuses to replace another display
-                 manager. Records the prior files, enabled state, and default
-                 target before changing them. The minimal greeter logs in
-                 SDDM's remembered last user and intentionally has no user
-                 chooser, matching Omarchy's single-user workstation model.
+                 Install greetd with Omarchy's login screen (the greeter,
+                 its PAM service, the session entry, and upstream's
+                 wait-for-GPU and after-sleep recovery drop-ins), rendered
+                 from this checkout into root-owned copies under
+                 /usr/local/share/omarchy-overlay/ and published whole, and
+                 a passwordless grant that lets theme switches recolor it.
+                 Enables greetd.service for the next boot and disables
+                 sddm.service, without starting or stopping either now.
+                 Carries over the user SDDM signed in and its autologin, or
+                 else signs in this user without autologin. Explicit opt-in
+                 and never included in "all". Refuses to replace a display
+                 manager other than SDDM, including a greetd set up outside
+                 this stage, and refuses while the SDDM login an earlier
+                 release of this stage set up is still in place: roll that
+                 back first. Records the prior files, enabled states, and
+                 default target before changing them. The login screen signs
+                 in one user and intentionally has no user chooser, matching
+                 Omarchy's single-user workstation model.
   display-manager-rollback
-                 Disable SDDM when this setup enabled it and restore the exact
-                 files and default target recorded by display-manager. Leaves
-                 installed packages in place to avoid removing dependencies
-                 another host package may now use.
+                 Restore the exact files, display manager, and default target
+                 recorded by display-manager. SDDM, if it was enabled before,
+                 takes the login back first and is confirmed before greetd is
+                 disabled or its files removed; if that fails, nothing else
+                 changes and the rollback stays active to retry. Also undoes
+                 the SDDM login an earlier release of this stage set up.
+                 Leaves installed packages in place to avoid removing
+                 dependencies another host package may now use.
   status         Read-only report of what each stage has and hasn't done.
   all            Every desktop stage above in dependency order, through the
                  session entry, but never display-manager (the one-shot setup
@@ -104,7 +118,9 @@ Modes:
   artifacts            Reconcile already-recorded static system artifacts for
                        lock, session-entry, or display-manager without a
                        package transaction. Display-manager artifacts preserve
-                       SDDM's enabled state, default target, and runtime state.
+                       the enabled display manager, the default target, and
+                       greetd's login user and autologin, and leave an
+                       earlier release's SDDM login as it is.
   register             Record an existing, successfully probed overlay without
                        reapplying packages, configuration, or system files.
                        Add --repair to replace a stale or malformed descriptor
@@ -155,6 +171,7 @@ session_entry=1
 all_configs=0
 repair_registration=0
 setup_core_repair=0
+setup_core_repair_finishing=0
 check_artifacts=0
 operation=setup
 declare -A selected=()
@@ -350,8 +367,50 @@ stage_selected() {
 # rollback here. Renaming the command must never orphan those transactions.
 display_manager_state_root="$HOME/.local/state/omarchy/dev-setup-desktop/display-manager"
 display_manager_active_file="$display_manager_state_root/active"
-# Frozen index mapping for transactions created before the versioned inventory.
-# Never reorder or extend this array; change display_manager_paths instead.
+
+# The login screen's root-owned copies. greetd runs the greeter from them as
+# its greeter user, and root runs or reads the rest for PAM, sudo, and systemd,
+# so none of them may be the user-writable checkout. The checkout's files name
+# the packaged /usr/share/omarchy/default/splash and /usr/bin helpers, which
+# these copies are rendered to replace.
+product_splash_dir=/usr/share/omarchy/default/splash
+overlay_share_dir=/usr/local/share/omarchy-overlay
+# greetd runs the greeter through this link. It names one complete release in
+# splash.d, and is switched to the next one in a single rename; splash.d/previous
+# names the release it last replaced, the last one that worked. Releases are
+# never deleted by this stage; old ones stay until removed by hand.
+login_splash_dir=$overlay_share_dir/splash
+login_splash_releases=$overlay_share_dir/splash.d
+login_colors_writer=$overlay_share_dir/login-colors
+login_recover_helper=$overlay_share_dir/login-recover
+wait_drm_helper=$overlay_share_dir/wait-drm
+# Present from before a drop-in is published until systemd has reloaded it, so
+# a reload that failed or never ran is still owed on the next run.
+login_reload_marker=$overlay_share_dir/daemon-reload-pending
+login_colors_sudoers=/etc/sudoers.d/omarchy-overlay-login-colors
+# What greetd runs from default/splash: the greeter, its Hyprland config and
+# keyboard layouts, the session it starts, and that session's environment, plus
+# ui/ whole. The rest of default/splash is the boot splash, which belongs to the
+# host's boot chain on an overlay.
+login_splash_files=(greeter greeter.lua layouts login-session login-session.env)
+# Upstream's systemd drop-ins for the login screen that an overlay needs too:
+# recovering it after a sleep that froze its start, and waiting for the GPU's
+# own driver before greetd starts Hyprland. Installed under overlay names.
+login_unit_sources=(
+  systemd-suspend.service.d/10-omarchy-login-recover.conf
+  systemd-hibernate.service.d/10-omarchy-login-recover.conf
+  systemd-hybrid-sleep.service.d/10-omarchy-login-recover.conf
+  systemd-suspend-then-hibernate.service.d/10-omarchy-login-recover.conf
+  greetd.service.d/10-omarchy-wait-drm.conf
+)
+login_unit_targets=()
+for login_unit in "${login_unit_sources[@]}"; do
+  login_unit_targets+=("/etc/systemd/system/${login_unit/\/10-omarchy-//10-omarchy-overlay-}")
+done
+login_colors_grant=0
+
+# Frozen index mapping for transactions created before the versioned inventory,
+# all of them SDDM's. Never reorder or extend this array.
 display_manager_legacy_paths=(
   "$(system_path /etc/sddm.conf.d/10-theme.conf)"
   "$(system_path /etc/sddm.conf.d/10-wayland.conf)"
@@ -362,21 +421,50 @@ display_manager_legacy_paths=(
   "$(system_path /usr/local/share/wayland-sessions/omarchy.desktop)"
   "$(system_path /var/lib/sddm/state.conf)"
 )
-display_manager_paths=("${display_manager_legacy_paths[@]}")
+# Everything the greetd login screen writes. Each transaction keeps its own
+# inventory, which rollback follows, so this list may grow but older
+# transactions still restore exactly what they captured.
+display_manager_paths=(
+  "$(system_path /etc/greetd/config.toml)"
+  "$(system_path /etc/pam.d/omarchy-login)"
+  "$(system_path "$login_colors_sudoers")"
+  "$(system_path "$login_splash_dir")"
+  "$(system_path "$login_colors_writer")"
+  "$(system_path /usr/local/share/wayland-sessions/omarchy.desktop)"
+  "$(system_path /var/lib/omarchy/login/colors)"
+  "$(system_path "$login_splash_releases")"
+  "$(system_path "$login_recover_helper")"
+  "$(system_path "$wait_drm_helper")"
+  "$(system_path "$login_reload_marker")"
+)
+for login_unit in "${login_unit_targets[@]}"; do
+  display_manager_paths+=("$(system_path "$login_unit")")
+done
 display_manager_recorded_paths=()
 
 validate_display_manager_paths() {
-  local path relative
+  local path relative unit allowed
   local -A seen=()
 
   (( $# > 0 )) || return 1
   for path in "$@"; do
     # An inventory is data, never shell code or an arbitrary sudo destination.
-    # This scope also permits restoring retired SDDM config files.
+    # This scope also permits restoring the retired SDDM release's files.
     [[ $path == "$system_root"/* ]] || return 1
     relative=${path#"$system_root"}
     case "$relative" in
+      /etc/greetd/config.toml|/etc/pam.d/omarchy-login|"$login_colors_sudoers"|/var/lib/omarchy/login/colors) ;;
+      "$login_splash_dir"|"$login_splash_releases"|"$login_colors_writer"|"$login_recover_helper"|"$wait_drm_helper"|"$login_reload_marker") ;;
       /usr/share/sddm/hyprland.lua|/usr/share/sddm/themes/omarchy|/usr/local/share/wayland-sessions/omarchy.desktop|/var/lib/sddm/state.conf) ;;
+      /etc/systemd/system/*)
+        allowed=0
+        for unit in "${login_unit_targets[@]}"; do
+          if [[ $relative == "$unit" ]]; then
+            allowed=1
+          fi
+        done
+        (( allowed )) || return 1
+        ;;
       *) [[ $relative =~ ^/etc/sddm\.conf\.d/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.conf$ ]] || return 1 ;;
     esac
     [[ -z ${seen[$path]:-} ]] || return 1
@@ -408,17 +496,25 @@ write_display_manager_inventory() {
     echo "Error: refusing to write an invalid display-manager path inventory; existing transaction is unchanged." >&2
     return 1
   fi
-  printf '%s\n' 1 "${display_manager_recorded_paths[@]}" >"$transaction_dir/inventory.new"
-  mv -- "$transaction_dir/inventory.new" "$transaction_dir/inventory"
+  printf '%s\n' 1 "${display_manager_recorded_paths[@]}" >"$transaction_dir/inventory.new" || return 1
+  # The new inventory, and every record it names, are on disk before it
+  # replaces the one in use; a failure keeps the old one.
+  flush_transaction_records "$transaction_dir" || return 1
+  mv -- "$transaction_dir/inventory.new" "$transaction_dir/inventory" || return 1
+  flush_user_paths "$transaction_dir" || return 1
 }
 
 capture_display_manager_path() {
-  local transaction_dir="$1" index="$2" path="$3"
+  local transaction_dir="$1" index="$2" path="$3" exists
 
-  if sudo test -e "$path" || sudo test -L "$path"; then
+  # A probe that cannot run is not proof of absence: it stops before anything
+  # is recorded.
+  exists=$(privileged_probe exists "$path")
+  if [[ $exists == "yes" ]]; then
     # A retry after interruption must replace the incomplete unpublished copy.
     sudo rm -rf -- "$transaction_dir/backup/$index"
     sudo cp -aT "$path" "$transaction_dir/backup/$index"
+    flush_tree "$transaction_dir/backup/$index"
     printf 'present\n' >"$transaction_dir/path-$index-state"
     echo "    rollback: captured $path"
   else
@@ -445,6 +541,12 @@ display_manager_transaction_id() {
   printf '%s' "$transaction_id"
 }
 
+# The SDDM release recorded SDDM's state alone. A greetd transaction records
+# greetd's too.
+display_manager_transaction_uses_greetd() {
+  [[ -f $display_manager_state_root/transactions/$1/greetd-enabled-before ]]
+}
+
 validate_display_manager_transaction() {
   local transaction_id="$1"
   local transaction_dir="$display_manager_state_root/transactions/$transaction_id"
@@ -453,6 +555,13 @@ validate_display_manager_transaction() {
   [[ -f $transaction_dir/sddm-enabled-before ]] || return 1
   state=$(<"$transaction_dir/sddm-enabled-before")
   [[ $state == "enabled" || $state == "disabled" ]] || return 1
+
+  # Setup refuses a host already on greetd, so greetd was always disabled before.
+  if [[ -e $transaction_dir/greetd-enabled-before || -L $transaction_dir/greetd-enabled-before ]]; then
+    [[ -f $transaction_dir/greetd-enabled-before ]] || return 1
+    state=$(<"$transaction_dir/greetd-enabled-before")
+    [[ $state == "disabled" ]] || return 1
+  fi
 
   [[ -f $transaction_dir/default-target-before ]] || return 1
   state=$(<"$transaction_dir/default-target-before")
@@ -470,75 +579,417 @@ validate_display_manager_transaction() {
   done
 }
 
-display_manager_artifacts_installed() {
-  local theme_source="$checkout/default/sddm/omarchy"
-  local theme_target
-  theme_target=$(system_path /usr/share/sddm/themes/omarchy)
+# The SDDM login an earlier release of this stage set up, not yet switched to
+# greetd. It keeps working from its own root-owned copies, and this release
+# leaves it as it is until the stage is run again.
+display_manager_legacy_active() {
+  local transaction_id
 
-  package_requirement_satisfied sddm || return 1
-  package_requirement_satisfied qt6-wayland || return 1
-  cmp -s "$checkout/etc/sddm.conf.d/10-theme.conf" "$(system_path /etc/sddm.conf.d/10-theme.conf)" || return 1
-  cmp -s "$checkout/etc/sddm.conf.d/10-wayland.conf" "$(system_path /etc/sddm.conf.d/10-wayland.conf)" || return 1
-  cmp -s "$checkout/default/sddm/hyprland.lua" "$(system_path /usr/share/sddm/hyprland.lua)" || return 1
+  transaction_id=$(display_manager_transaction_id) || return 1
+  validate_display_manager_transaction "$transaction_id" || return 1
+  ! display_manager_transaction_uses_greetd "$transaction_id"
+}
+
+# Writes the checkout's $1 to $2 with the packaged login screen and helper
+# paths rewritten to this overlay's copies. Any other reference to the product
+# tree is refused: the copies have nothing there, and greetd or systemd would
+# run something that fails.
+render_login_file() {
+  local source="$1" target="$2"
+
+  # Every step is checked: callers test this function, which turns errexit off.
+  sed -e "s|$product_splash_dir|$login_splash_dir|g" \
+    -e "s|/usr/bin/omarchy-system-login-recover|$login_recover_helper|g" \
+    -e "s|/usr/bin/omarchy-system-wait-drm|$wait_drm_helper|g" \
+    "$source" >"$target" || return 1
+  if grep -Eq '/usr/share/omarchy|/usr/bin/omarchy-' "$target"; then
+    echo "Error: $source names a path under /usr/share/omarchy or /usr/bin that this overlay's login screen has no copy of; refusing to install it." >&2
+    return 1
+  fi
+  if [[ -x $source ]]; then
+    chmod 0755 "$target" || return 1
+  else
+    chmod 0644 "$target" || return 1
+  fi
+}
+
+# The login screen as this stage installs it, rendered from the checkout into
+# $1: splash/, login-colors, login-recover, and wait-drm as under
+# /usr/local/share/omarchy-overlay, the sessions' PAM service as
+# pam.d/omarchy-login, and the systemd drop-ins under units/ by their target
+# paths.
+render_login_artifacts() {
+  local out="$1" file source index
+
+  install -d "$out/splash/ui" "$out/pam.d" || return 1
+  for file in "${login_splash_files[@]}"; do
+    render_login_file "$checkout/default/splash/$file" "$out/splash/$file" || return 1
+  done
+  for source in "$checkout"/default/splash/ui/*; do
+    render_login_file "$source" "$out/splash/ui/${source##*/}" || return 1
+  done
+  install -m 0755 "$checkout/default/overlay/login-colors" "$out/login-colors" || return 1
+  render_login_file "$checkout/bin/omarchy-system-login-recover" "$out/login-recover" || return 1
+  render_login_file "$checkout/bin/omarchy-system-wait-drm" "$out/wait-drm" || return 1
+  render_login_file "$checkout/etc/pam.d/omarchy-login" "$out/pam.d/omarchy-login" || return 1
+  for index in "${!login_unit_sources[@]}"; do
+    install -d "$out/units${login_unit_targets[$index]%/*}" || return 1
+    render_login_file "$checkout/etc/systemd/system/${login_unit_sources[$index]}" "$out/units${login_unit_targets[$index]}" || return 1
+  done
+}
+
+# Whether the login screen release at $2 holds exactly the rendered tree $1:
+# every file, its content, and whether it is executable.
+login_splash_release_matches() {
+  local staged="$1" release="$2"
+
+  [[ -d $release ]] || return 1
+  diff -qr "$staged" "$release" >/dev/null 2>&1 || return 1
+  [[ $(cd "$staged" && find . -type f -printf '%m %P\n' | sort) == "$(cd "$release" && find . -type f -printf '%m %P\n' | sort)" ]]
+}
+
+# Publishes the rendered login screen $1 without ever removing the one greetd
+# runs: a complete release is installed beside it and checked, then recorded as
+# splash.d/pending before splash.d/previous and the splash link are switched,
+# each in one rename. An interrupted or failed publication leaves the link on a
+# complete release, and the next run finishes the recorded switch before
+# anything else, so previous always names the release last replaced. Releases
+# are never deleted here; old ones are small and stay until removed by hand.
+publish_login_splash() {
+  local staged="$1" link releases current="" release directory file relative mode
+
+  link=$(system_path "$login_splash_dir")
+  releases=$(system_path "$login_splash_releases")
+  if [[ -e $link && ! -L $link ]]; then
+    echo "Error: $link is not a link to a login screen release; refusing to replace it." >&2
+    return 1
+  fi
+  finish_login_splash_switch
+  if [[ -L $link ]]; then
+    current=$(readlink "$link")
+  fi
+
+  if [[ -z $current ]] || ! login_splash_release_matches "$staged" "${link%/*}/$current"; then
+    release="${releases##*/}/$(date +%s%N)"
+    # Explicit modes: the greeter user reads all of it, whatever sudo's umask.
+    sudo install -d -m 0755 "${link%/*}" "$releases" "${link%/*}/$release"
+    while IFS= read -r -d '' directory; do
+      sudo install -d -m 0755 "${link%/*}/$release/${directory#"$staged"/}"
+    done < <(find "$staged" -mindepth 1 -type d -print0)
+    while IFS= read -r -d '' file; do
+      relative=${file#"$staged"/}
+      if [[ -x $file ]]; then
+        mode=755
+      else
+        mode=644
+      fi
+      sudo install -m "$mode" "$file" "${link%/*}/$release/$relative"
+    done < <(find "$staged" -type f -print0)
+    if ! login_splash_release_matches "$staged" "${link%/*}/$release"; then
+      echo "Error: the new login screen release did not install completely; greetd keeps the one it runs." >&2
+      return 1
+    fi
+    # Its data and names on disk before anything records or names it.
+    flush_tree "${link%/*}/$release"
+    flush_paths "$releases" "${link%/*}" "${link%/*/*}"
+    sudo ln -sfn "${release##*/}" "$releases/pending.omarchy-new"
+    sudo mv -fT -- "$releases/pending.omarchy-new" "$releases/pending"
+    flush_paths "$releases"
+    finish_login_splash_switch
+  fi
+}
+
+# Finishes the switch splash.d/pending records, if one is: the release the
+# link names becomes previous, then the link names the pending release, then
+# the record goes. Each step is a rename that is safe to repeat, so a run
+# interrupted anywhere in it is finished here.
+finish_login_splash_switch() {
+  local link releases pending current=""
+
+  link=$(system_path "$login_splash_dir")
+  releases=$(system_path "$login_splash_releases")
+  [[ -L $releases/pending ]] || return 0
+  pending=$(readlink "$releases/pending")
+  if [[ $pending == */* || ! -d $releases/$pending ]]; then
+    echo "Error: $releases/pending does not name a login screen release; refusing to switch to it." >&2
+    return 1
+  fi
+  if [[ -L $link ]]; then
+    current=$(readlink "$link")
+  fi
+  if [[ ${current##*/} != "$pending" ]]; then
+    if [[ -n $current ]]; then
+      sudo ln -sfn "${current##*/}" "$releases/previous.omarchy-new"
+      sudo mv -fT -- "$releases/previous.omarchy-new" "$releases/previous"
+      flush_paths "$releases"
+    fi
+    sudo ln -sfn "${releases##*/}/$pending" "$link.omarchy-new"
+    sudo mv -fT -- "$link.omarchy-new" "$link"
+    flush_paths "${link%/*}"
+  fi
+  sudo rm -f -- "$releases/pending"
+  flush_paths "$releases"
+}
+
+# Replaces one root-owned file in a single rename, so a reader (greetd, PAM,
+# sudo, systemd) sees the old file or the new one, never a partial one. The
+# temporary name starts with a dot and has no .conf suffix, which sudo's
+# includedir and systemd's drop-in directories both ignore.
+publish_login_file() {
+  publish_system_file "$1" "$2" "$(system_path "$3")"
+}
+
+# The same for a target given as its full path. Every step is checked, so a
+# caller may also test its status. A failure before the rename leaves the old
+# file in place and returns 1; a failed flush after it leaves the complete new
+# file in place, not yet known to be on disk, and returns 2. Each says so.
+publish_system_file() {
+  local mode="$1" source="$2" target="$3" temporary
+
+  temporary="${target%/*}/.${target##*/}.omarchy-new"
+  if ! sudo install -Dm"$mode" "$source" "$temporary" || ! flush_paths "$temporary" ||
+    ! sudo mv -fT -- "$temporary" "$target"; then
+    echo "Error: could not replace $target; the previous file is still in place." >&2
+    return 1
+  fi
+  if ! flush_paths "${target%/*}" "${target%/*/*}"; then
+    echo "Error: $target was replaced, but could not be flushed to disk; run the same command again to finish." >&2
+    return 2
+  fi
+}
+
+# Answers yes or no for $2 as root: "exists" (anything, a dangling link
+# included), "directory" (one, or a link to one), "real-directory" (not a
+# link), or "file" (regular, or a link to one).
+# Prints nothing and fails when the probe itself cannot run, which callers
+# treat as an error, never as a no.
+privileged_probe() {
+  local answer
+
+  answer=$(sudo sh -c '
+    case $1 in
+      exists) if [ -e "$2" ] || [ -L "$2" ]; then echo yes; else echo no; fi ;;
+      directory) if [ -d "$2" ]; then echo yes; else echo no; fi ;;
+      real-directory) if [ -d "$2" ] && [ ! -L "$2" ]; then echo yes; else echo no; fi ;;
+      file) if [ -f "$2" ]; then echo yes; else echo no; fi ;;
+      *) exit 2 ;;
+    esac' sh "$1" "$2") || {
+    echo "Error: could not check $2 as root." >&2
+    return 1
+  }
+  if [[ $answer != "yes" && $answer != "no" ]]; then
+    echo "Error: could not check $2 as root." >&2
+    return 1
+  fi
+  printf '%s' "$answer"
+}
+
+# yes when greetd's configuration, read as root, runs this overlay's login
+# screen with the sessions' PAM service; no when it does not or is absent.
+# Fails when it cannot be read.
+greetd_config_runs_login_screen_as_root() {
+  local config exists content
+
+  config=$(system_path /etc/greetd/config.toml)
+  exists=$(privileged_probe file "$config") || return 1
+  if [[ $exists == "no" ]]; then
+    printf no
+    return 0
+  fi
+  content=$(sudo cat -- "$config") || {
+    echo "Error: could not read $config as root." >&2
+    return 1
+  }
+  if grep -Eq "^command = \"$login_splash_dir/greeter( [^\"]+)?\"\$" <<<"$content" &&
+    grep -Fqx 'service = "omarchy-login"' <<<"$content"; then
+    printf yes
+  else
+    printf no
+  fi
+}
+
+# Flushes $@ to stable storage as root: a file's data before the rename that
+# makes it live, a directory after a rename so the new name survives a crash.
+# A failed flush stops the run before the step it guards, for a rerun to retry.
+flush_paths() {
+  sudo sync -- "$@"
+}
+
+# The same for the user's own state: transaction records and migration markers.
+flush_user_paths() {
+  sync -- "$@"
+}
+
+# The whole filesystem holding $1, for what systemctl writes there (enablement
+# links, the default target), whose files this setup does not name itself.
+flush_filesystem_of() {
+  sudo sync -f -- "$1"
+}
+
+# Every file and directory under $1, $1 included. Links are not followed; their
+# directory's flush keeps them. A listing that fails stops before any flush.
+flush_tree() {
+  local list
+  local -a entries=()
+
+  list=$(mktemp) || return 1
+  # Root lists; the user's own temporary file receives the list.
+  # shellcheck disable=SC2024
+  if ! sudo find "$1" ! -type l -print0 >"$list"; then
+    rm -f "$list"
+    return 1
+  fi
+  mapfile -d '' entries <"$list"
+  rm -f "$list"
+  if (( ${#entries[@]} > 0 )); then
+    flush_paths "${entries[@]}" || return 1
+  fi
+}
+
+# A transaction's own records, its backup directory, and the directory that
+# holds it, before the step the records let rollback undo. A listing that
+# fails stops before anything relies on them.
+flush_transaction_records() {
+  local list
+  local -a records=()
+
+  list=$(mktemp) || return 1
+  if ! find "$1" -mindepth 1 -maxdepth 1 ! -type l -print0 >"$list"; then
+    rm -f "$list"
+    echo "Error: could not list the rollback records in $1 to flush them." >&2
+    return 1
+  fi
+  mapfile -d '' records <"$list"
+  rm -f "$list"
+  flush_user_paths "${records[@]}" "$1" "${1%/*}" || return 1
+}
+
+# The packaged etc/sudoers.d/omarchy-theme-splash, narrowed to this overlay's
+# owner and pointed at the root-owned writer, never at the checkout.
+render_login_colors_sudoers() {
+  local hex='[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
+
+  printf '%s\n' \
+    "# Written by omarchy-overlay-setup's display-manager stage. A theme switch" \
+    "# recolors the login screen without a password, as etc/sudoers.d/omarchy-theme-splash" \
+    "# allows on a packaged install: for this overlay's owner, the root-owned" \
+    "# writer, and exactly four six-digit hex colors." \
+    "$current_user ALL=(root) NOPASSWD: $login_colors_writer $hex $hex $hex $hex"
+}
+
+# Whether greetd's configuration runs this overlay's login screen with the
+# sessions' PAM service. The user and autologin in it are the host's choice.
+greetd_config_names_login_screen() {
+  local config
+
+  config=$(system_path /etc/greetd/config.toml)
+  [[ -f $config && -r $config ]] || return 1
+  grep -Eq "^command = \"$login_splash_dir/greeter( [^\"]+)?\"\$" "$config" &&
+    grep -Fqx 'service = "omarchy-login"' "$config"
+}
+
+# greetd's configuration for this login screen, written to $1 by
+# omarchy-system-login running as the user on a scratch tree, so root only
+# installs the result. It signs in the user, and keeps the autologin, SDDM had;
+# where SDDM named nobody, this overlay's owner, without autologin.
+render_greetd_config() {
+  local out="$1" scratch path sddm_file
+
+  scratch=$(mktemp -d)
+  # What this stage installs, so the configuration names them.
+  install -d "$scratch/etc/pam.d" "$scratch$login_splash_dir"
+  : >"$scratch/etc/pam.d/omarchy-login"
+  : >"$scratch$login_splash_dir/greeter"
+  getent passwd >"$scratch/etc/passwd"
+  # SDDM's state directory is private to sddm, so root reads both files into
+  # the user's own scratch copies.
+  for path in /etc/sddm.conf.d/autologin.conf /var/lib/sddm/state.conf; do
+    sddm_file=$(privileged_probe file "$(system_path "$path")")
+    if [[ $sddm_file == "yes" ]]; then
+      install -d "$scratch${path%/*}"
+      # shellcheck disable=SC2024
+      sudo cat "$(system_path "$path")" >"$scratch$path"
+    fi
+  done
+  omarchy-system-login --root "$scratch" --from-sddm
+  if grep -Fqx "command = \"$login_splash_dir/greeter\"" "$scratch/etc/greetd/config.toml"; then
+    omarchy-system-login --root "$scratch" "$current_user" 2>/dev/null || true
+  fi
+  cp "$scratch/etc/greetd/config.toml" "$out"
+  rm -rf "$scratch"
+}
+
+# A read-only probe, so the sudoers grant, which only root can read, is not
+# part of it; setup and artifact reconciliation always rewrite that file.
+display_manager_artifacts_installed() {
+  local package rendered unit result=0
+  local -a dm_pkgs=()
+
+  mapfile -t dm_pkgs < <(group_packages display-manager)
+  for package in "${dm_pkgs[@]}"; do
+    package_requirement_satisfied "$package" || return 1
+  done
   cmp -s "$checkout/default/wayland-sessions/omarchy.desktop" "$(system_path /usr/local/share/wayland-sessions/omarchy.desktop)" || return 1
-  diff -qr "$theme_source" "$theme_target" >/dev/null 2>&1 || return 1
-  cmp -s <(printf '[Users]\nRememberLastUser=true\nRememberLastSession=true\n') \
-    "$(system_path /etc/sddm.conf.d/99-omarchy-login.conf)" || return 1
+  greetd_config_names_login_screen || return 1
+  # An unfinished publication or reload is not yet what systemd and greetd run.
+  if login_publication_pending; then
+    return 1
+  fi
+
+  rendered=$(mktemp -d) || return 1
+  if ! render_login_artifacts "$rendered" 2>/dev/null ||
+    ! login_splash_release_matches "$rendered/splash" "$(system_path "$login_splash_dir")" ||
+    ! cmp -s "$rendered/login-colors" "$(system_path "$login_colors_writer")" ||
+    ! cmp -s "$rendered/login-recover" "$(system_path "$login_recover_helper")" ||
+    ! cmp -s "$rendered/wait-drm" "$(system_path "$wait_drm_helper")" ||
+    ! cmp -s "$rendered/pam.d/omarchy-login" "$(system_path /etc/pam.d/omarchy-login)"; then
+    result=1
+  fi
+  for unit in "${login_unit_targets[@]}"; do
+    if ! cmp -s "$rendered/units$unit" "$(system_path "$unit")"; then
+      result=1
+    fi
+  done
+  rm -rf "$rendered"
+  return "$result"
+}
+
+# A splash switch or a systemd reload an earlier run started and did not finish.
+login_publication_pending() {
+  [[ -e $(system_path "$login_reload_marker") || -L $(system_path "$login_splash_releases")/pending ]]
 }
 
 display_manager_configured() {
   display_manager_artifacts_installed || return 1
-  systemctl is-enabled --quiet sddm.service 2>/dev/null || return 1
+  systemctl is-enabled --quiet greetd.service 2>/dev/null || return 1
   [[ $(systemctl get-default 2>/dev/null) == "graphical.target" ]]
 }
 
 preflight_display_manager() {
-  local source alias_path alias_target default_target transaction_id
+  local source alias_path alias_target expected_owner default_target transaction_id rendered greetd_enabled
 
   if ! validate_display_manager_paths "${display_manager_paths[@]}"; then
     echo "Error: the managed display-manager paths are outside the supported scope, empty, or duplicated; fix the checkout before applying this stage." >&2
     return 1
   fi
 
-  for source in \
-    "$checkout/etc/sddm.conf.d/10-theme.conf" \
-    "$checkout/etc/sddm.conf.d/10-wayland.conf" \
-    "$checkout/default/sddm/hyprland.lua" \
-    "$checkout/default/wayland-sessions/omarchy.desktop" \
-    "$checkout/default/sddm/omarchy/Main.qml" \
-    "$checkout/default/sddm/omarchy/metadata.desktop" \
-    "$checkout/default/sddm/omarchy/theme.conf" \
-    "$checkout/default/sddm/omarchy/bullet.png" \
-    "$checkout/default/sddm/omarchy/entry.png" \
-    "$checkout/default/sddm/omarchy/entry-failed.png" \
-    "$checkout/default/sddm/omarchy/lock.png" \
-    "$checkout/default/sddm/omarchy/lock-failed.png" \
-    "$checkout/default/sddm/omarchy/logo.png"; do
-    if [[ ! -f $source ]]; then
-      echo "Error: required SDDM source is missing: $source" >&2
-      exit 1
-    fi
-  done
-  if [[ ! -d $checkout/default/sddm/omarchy ]]; then
-    echo "Error: required SDDM theme is missing: $checkout/default/sddm/omarchy" >&2
-    exit 1
-  fi
-  if find "$checkout/default/sddm/omarchy" -type l -print -quit | grep -q .; then
-    echo "Error: the SDDM theme contains a symlink; refusing to publish checkout-controlled links under /usr/share/sddm." >&2
-    exit 1
-  fi
-
   alias_path=$(system_path /etc/systemd/system/display-manager.service)
   if [[ -e $alias_path || -L $alias_path ]]; then
     alias_target=$(readlink -f "$alias_path" 2>/dev/null || true)
-    if [[ $(basename "$alias_target") != "sddm.service" ]]; then
-      if [[ $operation == "artifacts" ]]; then
+    if [[ $operation == "artifacts" ]]; then
+      expected_owner=greetd.service
+      if display_manager_legacy_active; then
+        expected_owner=sddm.service
+      fi
+      if [[ $(basename "$alias_target") != "$expected_owner" ]]; then
         echo "Error: the recorded display-manager stage no longer owns $alias_path: ${alias_target:-unresolvable}" >&2
         display_manager_repair_guidance
-      else
-        echo "Error: another display manager owns $alias_path: ${alias_target:-unresolvable}" >&2
-        echo "Disable it explicitly before selecting display-manager; this setup will not replace it." >&2
+        exit 1
       fi
+    elif [[ $(basename "$alias_target") != "sddm.service" && $(basename "$alias_target") != "greetd.service" ]]; then
+      # SDDM is what this stage replaces, and greetd is what it configures.
+      echo "Error: another display manager owns $alias_path: ${alias_target:-unresolvable}" >&2
+      echo "Disable it explicitly before selecting display-manager; this setup will not replace it." >&2
       exit 1
     fi
   fi
@@ -563,11 +1014,79 @@ preflight_display_manager() {
     echo "Refusing to replace it with a post-install baseline." >&2
     exit 1
   elif display_manager_artifacts_installed; then
-    echo "Error: the Omarchy display manager is already configured, but its original rollback transaction is missing." >&2
+    echo "Error: the Omarchy login screen is already configured, but its original rollback transaction is missing." >&2
     echo "Repair the registration with the currently installed stages while omitting display-manager." >&2
     echo "Refusing to record the installed Omarchy files as a false pre-install baseline." >&2
     exit 1
   fi
+
+  # The SDDM login an earlier release of this stage set up is undone by its own
+  # rollback first; greetd then starts from what came before it.
+  if [[ $operation == "setup" ]] && display_manager_legacy_active; then
+    echo "Error: this stage still has the SDDM login an earlier release set up (transaction $transaction_id)." >&2
+    echo "Run 'omarchy overlay setup display-manager-rollback' to undo it first, then select display-manager again." >&2
+    exit 1
+  fi
+
+  # A new transaction can start from SDDM or from no display manager. greetd
+  # already in use is another setup, whose configuration rollback could not put
+  # back before removing this one's greeter. A greetd transaction of this
+  # stage's own is a rerun.
+  if [[ $operation == "setup" ]] && { [[ -z ${transaction_id:-} ]] || ! display_manager_transaction_uses_greetd "$transaction_id"; }; then
+    greetd_enabled=$(unit_enabled greetd.service) || exit 1
+    if [[ $greetd_enabled == "yes" ]] || display_manager_owns_alias greetd.service; then
+      echo "Error: greetd is already this host's display manager, set up outside this stage." >&2
+      echo "This stage replaces SDDM or no display manager, and could not roll back to another greetd setup." >&2
+      echo "Disable greetd.service (keeping your configuration aside) before selecting display-manager." >&2
+      exit 1
+    fi
+  fi
+
+  # Reconciliation leaves an earlier release's SDDM login as it is, so nothing
+  # of this release's login screen needs to be installable for it.
+  if [[ $operation == "artifacts" ]] && display_manager_legacy_active; then
+    return 0
+  fi
+
+  for source in \
+    "$checkout/default/wayland-sessions/omarchy.desktop" \
+    "$checkout/default/overlay/login-colors" \
+    "$checkout/bin/omarchy-system-login-recover" \
+    "$checkout/bin/omarchy-system-wait-drm" \
+    "$checkout/etc/pam.d/omarchy-login" \
+    "$checkout/default/splash/ui/greeter.qml" \
+    "${login_splash_files[@]/#/$checkout/default/splash/}" \
+    "${login_unit_sources[@]/#/$checkout/etc/systemd/system/}"; do
+    if [[ ! -f $source ]]; then
+      echo "Error: required login screen source is missing: $source" >&2
+      exit 1
+    fi
+  done
+  if find "$checkout/default/splash/ui" -mindepth 1 ! -type f -print -quit | grep -q .; then
+    echo "Error: default/splash/ui holds a link or directory; refusing to publish checkout-controlled links under $login_splash_dir." >&2
+    exit 1
+  fi
+
+  # Rendered once here, so a source the copy cannot follow, or a grant sudo
+  # would not parse, fails before any write.
+  rendered=$(mktemp -d)
+  if ! render_login_artifacts "$rendered"; then
+    rm -rf "$rendered"
+    exit 1
+  fi
+  # sudoers takes a user name literally only in this shape.
+  if [[ $current_user =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+    login_colors_grant=1
+    render_login_colors_sudoers >"$rendered/sudoers"
+    if ! visudo -cqf "$rendered/sudoers" >/dev/null; then
+      rm -rf "$rendered"
+      echo "Error: the login-colors sudoers rule does not parse; refusing to install it." >&2
+      exit 1
+    fi
+  else
+    echo "Warning: sudoers cannot name '$current_user' safely; the login screen keeps its default colors on theme switches." >&2
+  fi
+  rm -rf "$rendered"
 }
 
 display_manager_repair_guidance() {
@@ -585,7 +1104,7 @@ display_manager_repair_guidance() {
 }
 
 begin_display_manager_transaction() {
-  local transaction_id transaction_dir index path recorded_path found
+  local transaction_id transaction_dir index path recorded_path found sddm_enabled greetd_enabled default_target
 
   transaction_id=$(display_manager_transaction_id || true)
   if [[ -n $transaction_id ]]; then
@@ -593,10 +1112,15 @@ begin_display_manager_transaction() {
       echo "Error: refusing to reuse an invalid display-manager rollback record." >&2
       return 1
     }
+    # Preflight refuses an earlier release's SDDM transaction and an unclosed
+    # rollback, so an active transaction here is this stage's own.
+    if ! display_manager_transaction_uses_greetd "$transaction_id" || [[ -e $display_manager_state_root/transactions/$transaction_id/rolled-back-at ]]; then
+      echo "Error: refusing to reuse display-manager transaction $transaction_id." >&2
+      return 1
+    fi
     transaction_dir="$display_manager_state_root/transactions/$transaction_id"
-    # Publish the legacy mapping before extending it. New paths are captured
-    # before the inventory is atomically extended and before any artifact write.
-    write_display_manager_inventory "$transaction_dir"
+    # New paths are captured before the inventory is atomically extended and
+    # before any artifact write. An unchanged inventory is left as it is.
     for path in "${display_manager_paths[@]}"; do
       found=0
       for recorded_path in "${display_manager_recorded_paths[@]}"; do
@@ -612,21 +1136,48 @@ begin_display_manager_transaction() {
         write_display_manager_inventory "$transaction_dir"
       fi
     done
+    flush_transaction_records "$transaction_dir"
     echo "    rollback: reusing transaction $transaction_id"
     return 0
   fi
 
-  transaction_id=$(date +%s%N)
-  transaction_dir="$display_manager_state_root/transactions/$transaction_id"
-  mkdir -p "$transaction_dir/backup"
-  chmod 0700 "$display_manager_state_root" "$display_manager_state_root/transactions" "$transaction_dir" "$transaction_dir/backup"
+  # What is recorded is what rollback restores, so a state systemctl cannot
+  # tell stops setup before anything is created.
+  sddm_enabled=$(unit_enabled sddm.service)
+  greetd_enabled=$(unit_enabled greetd.service)
+  default_target=$(systemctl get-default)
+  if [[ $default_target != "graphical.target" && $default_target != "multi-user.target" ]]; then
+    echo "Error: unsupported default systemd target '$default_target'; expected graphical.target or multi-user.target." >&2
+    return 1
+  fi
 
-  if systemctl is-enabled --quiet sddm.service 2>/dev/null; then
+  # Built under a name nothing reads, and renamed to its id only once complete
+  # and on disk; an attempt that stopped earlier leaves a partial directory,
+  # which the next one removes.
+  transaction_id=$(date +%s%N)
+  mkdir -p "$display_manager_state_root/transactions"
+  chmod 0700 "$display_manager_state_root" "$display_manager_state_root/transactions"
+  for transaction_dir in "$display_manager_state_root"/transactions/.*.partial; do
+    if [[ -e $transaction_dir ]]; then
+      # Its backups are root's copies.
+      sudo rm -rf -- "$transaction_dir"
+    fi
+  done
+  transaction_dir="$display_manager_state_root/transactions/.$transaction_id.partial"
+  mkdir -p "$transaction_dir/backup"
+  chmod 0700 "$transaction_dir" "$transaction_dir/backup"
+
+  if [[ $sddm_enabled == "yes" ]]; then
     printf 'enabled\n' >"$transaction_dir/sddm-enabled-before"
   else
     printf 'disabled\n' >"$transaction_dir/sddm-enabled-before"
   fi
-  systemctl get-default >"$transaction_dir/default-target-before"
+  if [[ $greetd_enabled == "yes" ]]; then
+    printf 'enabled\n' >"$transaction_dir/greetd-enabled-before"
+  else
+    printf 'disabled\n' >"$transaction_dir/greetd-enabled-before"
+  fi
+  printf '%s\n' "$default_target" >"$transaction_dir/default-target-before"
 
   for index in "${!display_manager_paths[@]}"; do
     path="${display_manager_paths[$index]}"
@@ -635,72 +1186,229 @@ begin_display_manager_transaction() {
   display_manager_recorded_paths=("${display_manager_paths[@]}")
   write_display_manager_inventory "$transaction_dir"
 
+  # The baseline is on disk under its id before it is active, and active
+  # before anything it can restore is changed.
+  flush_transaction_records "$transaction_dir"
+  mv -T -- "$transaction_dir" "$display_manager_state_root/transactions/$transaction_id"
+  transaction_dir="$display_manager_state_root/transactions/$transaction_id"
+  flush_user_paths "$display_manager_state_root/transactions"
   printf '%s\n' "$transaction_id" >"$display_manager_active_file.new"
+  flush_user_paths "$display_manager_active_file.new"
   mv "$display_manager_active_file.new" "$display_manager_active_file"
+  flush_user_paths "$display_manager_state_root"
   echo "    rollback: recorded transaction $transaction_id under $display_manager_state_root"
 }
 
 apply_display_manager() {
-  local login_config state_config state_path theme_source theme_target theme_file relative_theme_file autologin_path preserved_dir transaction_id
+  local staged unit units_changed=0 reload_owed config_runs_login_screen sddm_enabled current_target
 
-  echo "    writes: /etc/sddm.conf.d/{10-theme,10-wayland,99-omarchy-login}.conf"
-  echo "    writes: /usr/share/sddm/{hyprland.lua,themes/omarchy/}"
-  echo "    writes: /usr/local/share/wayland-sessions/omarchy.desktop"
+  echo "    writes: $login_splash_dir (a link switched to a complete new release in $login_splash_releases; older releases are kept)"
+  echo "    writes: $login_colors_writer, $login_recover_helper, $wait_drm_helper"
+  echo "    writes: /etc/pam.d/omarchy-login, /usr/local/share/wayland-sessions/omarchy.desktop"
+  echo "    writes: greetd and sleep-service drop-ins named 10-omarchy-overlay-*.conf under /etc/systemd/system"
+  if (( login_colors_grant )); then
+    echo "    writes: $login_colors_sudoers (passwordless login-screen colors for $current_user)"
+  fi
   if [[ $operation == "setup" ]]; then
-    echo "    seeds when absent: /var/lib/sddm/state.conf (last user/session only; no autologin)"
-    echo "    enables: sddm.service for the next boot (not started now)"
+    echo "    writes unless it already runs this login screen: /etc/greetd/config.toml (SDDM's login user and autologin carried over)"
+    echo "    enables: greetd.service for the next boot (not started now), then disables sddm.service if enabled"
   else
-    echo "    preserves: SDDM enabled state, default target, runtime state.conf, and autologin.conf"
+    echo "    writes only if it no longer runs this login screen: /etc/greetd/config.toml"
+    echo "    preserves: greetd's login user and autologin, the enabled display manager, and the default target"
   fi
 
-  sudo install -Dm644 "$checkout/etc/sddm.conf.d/10-theme.conf" "$(system_path /etc/sddm.conf.d/10-theme.conf)"
-  sudo install -Dm644 "$checkout/etc/sddm.conf.d/10-wayland.conf" "$(system_path /etc/sddm.conf.d/10-wayland.conf)"
-  sudo install -Dm644 "$checkout/default/sddm/hyprland.lua" "$(system_path /usr/share/sddm/hyprland.lua)"
-  sudo install -Dm644 "$checkout/default/wayland-sessions/omarchy.desktop" "$(system_path /usr/local/share/wayland-sessions/omarchy.desktop)"
+  staged=$(mktemp -d)
+  render_login_artifacts "$staged"
 
-  theme_source="$checkout/default/sddm/omarchy"
-  theme_target=$(system_path /usr/share/sddm/themes/omarchy)
-  sudo rm -rf -- "$theme_target"
-  sudo install -d -m 0755 "$theme_target"
-  while IFS= read -r -d '' theme_file; do
-    relative_theme_file="${theme_file#"$theme_source"/}"
-    sudo install -Dm644 "$theme_file" "$theme_target/$relative_theme_file"
-  done < <(find "$theme_source" -type f -print0)
+  # Every file is replaced in one rename, and what the configuration and units
+  # name is in place before they name it.
+  publish_login_splash "$staged/splash"
+  publish_login_file 755 "$staged/login-colors" "$login_colors_writer"
+  publish_login_file 755 "$staged/login-recover" "$login_recover_helper"
+  publish_login_file 755 "$staged/wait-drm" "$wait_drm_helper"
+  # Before greetd's configuration names it: greetd won't start without it.
+  publish_login_file 644 "$staged/pam.d/omarchy-login" /etc/pam.d/omarchy-login
+  for unit in "${login_unit_targets[@]}"; do
+    if ! cmp -s "$staged/units$unit" "$(system_path "$unit")"; then
+      units_changed=1
+    fi
+  done
+  # Owed before the first drop-in changes, and kept until systemd has reloaded.
+  if (( units_changed )); then
+    sudo install -Dm644 /dev/null "$(system_path "$login_reload_marker")"
+    flush_paths "$(system_path "$login_reload_marker")" "$(system_path "$overlay_share_dir")"
+  fi
+  for unit in "${login_unit_targets[@]}"; do
+    publish_login_file 644 "$staged/units$unit" "$unit"
+  done
+  if (( login_colors_grant )); then
+    render_login_colors_sudoers >"$staged/sudoers"
+    publish_login_file 440 "$staged/sudoers" "$login_colors_sudoers"
+  fi
 
-  login_config=$(mktemp)
-  printf '[Users]\nRememberLastUser=true\nRememberLastSession=true\n' >"$login_config"
-  sudo install -Dm644 "$login_config" "$(system_path /etc/sddm.conf.d/99-omarchy-login.conf)"
-  rm -f "$login_config"
+  # Who it signs in, and autologin, are the host's from here on: written once,
+  # and again only if the configuration stops running this login screen. Read
+  # as root, so a configuration the user cannot read is never taken for none.
+  config_runs_login_screen=$(greetd_config_runs_login_screen_as_root)
+  if [[ $config_runs_login_screen != "yes" ]]; then
+    render_greetd_config "$staged/config.toml"
+    publish_login_file 644 "$staged/config.toml" /etc/greetd/config.toml
+  fi
+  rm -rf "$staged"
+
+  reload_owed=$(privileged_probe exists "$(system_path "$login_reload_marker")")
+  if [[ $reload_owed == "yes" ]]; then
+    sudo systemctl daemon-reload
+    sudo rm -f -- "$(system_path "$login_reload_marker")"
+    flush_paths "$(system_path "$overlay_share_dir")"
+  fi
 
   if [[ $operation == "setup" ]]; then
-    # Setup explicitly requests authenticated login. Keep later host edits as
-    # separate recovery copies without replacing the original rollback baseline.
-    autologin_path=$(system_path /etc/sddm.conf.d/autologin.conf)
-    if sudo test -e "$autologin_path" || sudo test -L "$autologin_path"; then
-      transaction_id=$(display_manager_transaction_id)
-      preserved_dir=$(mktemp -d "$display_manager_state_root/transactions/$transaction_id/autologin-preserved.XXXXXXXX")
-      sudo cp -aT "$autologin_path" "$preserved_dir/autologin.conf"
-      echo "    removes: $autologin_path (recovery copy: $preserved_dir/autologin.conf)"
-      sudo rm -f -- "$autologin_path"
+    current_target=$(systemctl get-default)
+    case $current_target in
+      graphical.target) ;;
+      multi-user.target) sudo systemctl set-default graphical.target ;;
+      *)
+        echo "Error: systemctl reports an unexpected default target '$current_target'." >&2
+        return 1
+        ;;
+    esac
+    # greetd takes the display-manager alias before SDDM is disabled, so a
+    # failed enable leaves SDDM the login screen. Neither is started or stopped:
+    # this session keeps running until the next boot.
+    sddm_enabled=$(unit_enabled sddm.service)
+    if [[ $sddm_enabled == "yes" ]]; then
+      sudo systemctl enable --force greetd.service
+      sudo systemctl disable sddm.service
+    else
+      sudo systemctl enable --force greetd.service
     fi
-    state_path=$(system_path /var/lib/sddm/state.conf)
-    if ! sudo test -e "$state_path" && ! sudo test -L "$state_path"; then
-      state_config=$(mktemp)
-      printf '[Last]\nSession=omarchy.desktop\nUser=%s\n' "$current_user" >"$state_config"
-      sudo install -Dm644 "$state_config" "$state_path"
-      sudo chown sddm:sddm "$state_path"
-      rm -f "$state_config"
-    fi
-
-    if [[ $(systemctl get-default) == "multi-user.target" ]]; then
-      sudo systemctl set-default graphical.target
-    fi
-    sudo systemctl enable sddm.service
+    # On disk before the ledger records the stage.
+    flush_filesystem_of "$(system_path /etc/systemd/system)"
   fi
 }
 
+# yes or no for whether systemd enables unit $1; fails, printing nothing,
+# when systemctl cannot tell, which callers treat as an error, never as a no.
+unit_enabled() {
+  local state
+
+  state=$(systemctl is-enabled "$1" 2>/dev/null) || true
+  case $state in
+    # A linked unit is only on the search path, not enabled; the
+    # display-manager alias is checked on its own.
+    enabled | enabled-runtime | alias) printf yes ;;
+    disabled | static | indirect | generated | transient | masked | masked-runtime | linked | linked-runtime | not-found | bad) printf no ;;
+    *)
+      echo "Error: systemctl could not tell whether $1 is enabled." >&2
+      return 1
+      ;;
+  esac
+}
+
+display_manager_owns_alias() {
+  local alias_target
+
+  alias_target=$(readlink -f "$(system_path /etc/systemd/system/display-manager.service)" 2>/dev/null || true)
+  [[ -n $alias_target && $(basename "$alias_target") == "$1" ]]
+}
+
+# Brings back the display managers the transaction recorded, and confirms the
+# one the next boot logs in with, before anything the current one runs from is
+# removed. The manager that is needed takes the display-manager alias first;
+# the other lets go only after that is confirmed. Fails, with the current login
+# untouched, when the needed manager cannot be confirmed. The recorded state is
+# SDDM or no display manager: setup refuses a host already on greetd, whose own
+# configuration a rollback could not restore before removing this one's.
+restore_display_manager_services() {
+  local transaction_dir="$1" sddm_before greetd_before="" enabled
+
+  # Called with || return 1, so errexit is off here: every step is checked, and
+  # a state systemctl cannot tell is a failure, never a no.
+  sddm_before=$(<"$transaction_dir/sddm-enabled-before") || return 1
+  if [[ -f $transaction_dir/greetd-enabled-before ]]; then
+    greetd_before=$(<"$transaction_dir/greetd-enabled-before") || return 1
+  fi
+
+  if [[ $sddm_before == "enabled" ]]; then
+    if ! sudo systemctl enable --force sddm.service; then
+      echo "Warning: enabling SDDM failed." >&2
+    fi
+    enabled=$(unit_enabled sddm.service) || return 1
+    if [[ $enabled != "yes" ]] || ! display_manager_owns_alias sddm.service; then
+      echo "Error: SDDM did not take the login back, so nothing was changed for greetd and the rollback stays active." >&2
+      echo "Make sddm.service installable and unmasked, then run 'omarchy overlay setup display-manager-rollback' again." >&2
+      return 1
+    fi
+  fi
+
+  # A greetd that is not installed, or already disabled, has nothing to let go.
+  if [[ $greetd_before == "disabled" ]]; then
+    if ! sudo systemctl disable greetd.service; then
+      echo "Warning: could not disable greetd, which may no longer be installed; checking that it is not enabled." >&2
+    fi
+    enabled=$(unit_enabled greetd.service) || return 1
+    if [[ $enabled == "yes" ]]; then
+      echo "Error: greetd is still enabled, so its login screen stays in place and the rollback stays active." >&2
+      echo "Disable greetd.service, then run 'omarchy overlay setup display-manager-rollback' again." >&2
+      return 1
+    fi
+  fi
+  if [[ $sddm_before == "disabled" ]]; then
+    enabled=$(unit_enabled sddm.service) || return 1
+    if [[ $enabled == "yes" ]]; then
+      if ! sudo systemctl disable sddm.service; then
+        echo "Warning: disabling SDDM failed." >&2
+      fi
+      enabled=$(unit_enabled sddm.service) || return 1
+      if [[ $enabled == "yes" ]]; then
+        echo "Error: SDDM is still enabled, so the rollback stays active." >&2
+        echo "Disable sddm.service, then run 'omarchy overlay setup display-manager-rollback' again." >&2
+        return 1
+      fi
+    fi
+  fi
+}
+
+# Puts one recorded path back as the transaction captured it: a copy of the
+# backup is flushed beside it and renamed into place, so the path is never a
+# partial copy; a path that was absent is removed. Existing parent directories
+# keep their modes. Safe to repeat.
+restore_display_manager_path() {
+  local transaction_dir="$1" index="$2" path="$3" state="$4" parent temporary parent_exists path_is_directory
+
+  parent=$(dirname "$path")
+  temporary="$parent/.${path##*/}.omarchy-restore"
+  # Probes that cannot run stop the rollback before any write here.
+  parent_exists=$(privileged_probe directory "$parent")
+  sudo rm -rf -- "$temporary"
+  if [[ $state == "present" ]]; then
+    if [[ $parent_exists == "no" ]]; then
+      sudo install -d -m 0755 "$parent"
+      parent_exists=yes
+    fi
+    sudo cp -aT "$transaction_dir/backup/$index" "$temporary"
+    flush_tree "$temporary"
+    flush_paths "$parent"
+    # A directory cannot be renamed over; its complete copy is on disk first.
+    path_is_directory=$(privileged_probe real-directory "$path")
+    if [[ $path_is_directory == "yes" ]]; then
+      sudo rm -rf -- "$path"
+    fi
+    sudo mv -fT -- "$temporary" "$path"
+  else
+    sudo rm -rf -- "$path"
+  fi
+  if [[ $parent_exists == "yes" ]]; then
+    flush_paths "$parent"
+  fi
+}
+
+# Undoes the active transaction, then closes it. Restoring writes
+# rolled-back-at last, so an active transaction with it has nothing left to
+# restore, and a retry only closes it. Every step is safe to repeat.
 rollback_display_manager() {
-  local transaction_id transaction_dir index path state previous_target
+  local transaction_id transaction_dir index path state previous_target current_target
 
   transaction_id=$(display_manager_transaction_id || true)
   if [[ -z $transaction_id ]] || ! validate_display_manager_transaction "$transaction_id"; then
@@ -710,36 +1418,94 @@ rollback_display_manager() {
   transaction_dir="$display_manager_state_root/transactions/$transaction_id"
 
   echo "==> display-manager-rollback"
+  if [[ -e $transaction_dir/rolled-back-at ]]; then
+    echo "    transaction $transaction_id is restored; closing it"
+    close_display_manager_rollback "$transaction_id"
+    return
+  fi
+
   echo "    restoring transaction: $transaction_id"
+  restore_display_manager_services "$transaction_dir" || return 1
+
+  previous_target=$(<"$transaction_dir/default-target-before")
+  current_target=$(systemctl get-default)
+  if [[ $current_target != "graphical.target" && $current_target != "multi-user.target" ]]; then
+    echo "Error: systemctl reports an unexpected default target '$current_target'; the rollback stays active." >&2
+    return 1
+  fi
+  if [[ $current_target != "$previous_target" ]]; then
+    sudo systemctl set-default "$previous_target"
+  fi
+  # The display manager and target the next boot uses are on disk before
+  # anything the current one runs from is removed.
+  flush_filesystem_of "$(system_path /etc/systemd/system)"
+
   for ((index = ${#display_manager_recorded_paths[@]} - 1; index >= 0; index--)); do
     path="${display_manager_recorded_paths[$index]}"
     state=$(<"$transaction_dir/path-$index-state")
-    sudo rm -rf -- "$path"
-    if [[ $state == "present" ]]; then
-      sudo install -d -m 0755 "$(dirname "$path")"
-      sudo cp -aT "$transaction_dir/backup/$index" "$path"
-    fi
+    restore_display_manager_path "$transaction_dir" "$index" "$path" "$state"
   done
-
-  if [[ $(<"$transaction_dir/sddm-enabled-before") == "enabled" ]]; then
-    if ! sudo systemctl enable sddm.service; then
-      echo "Warning: could not restore SDDM's enabled state; continuing the file and target rollback." >&2
-    fi
-  else
-    if ! sudo systemctl disable sddm.service; then
-      echo "Warning: could not restore SDDM's disabled state; continuing the file and target rollback." >&2
-    fi
-  fi
-
-  previous_target=$(<"$transaction_dir/default-target-before")
-  if [[ $(systemctl get-default) != "$previous_target" ]]; then
-    sudo systemctl set-default "$previous_target"
+  if display_manager_transaction_uses_greetd "$transaction_id"; then
+    # The drop-ins this stage installed are gone or restored.
+    sudo systemctl daemon-reload
   fi
 
   printf '%s\n' "$(date --iso-8601=seconds)" >"$transaction_dir/rolled-back-at"
+  flush_user_paths "$transaction_dir/rolled-back-at" "$transaction_dir"
+  close_display_manager_rollback "$transaction_id"
+}
+
+# Loads the recorded stages for closing a rollback and returns 0; returns 1
+# when there is no ledger at all. Returns 2, saying so, when a ledger exists but
+# cannot be read or validated, which is never taken as one without the stage.
+# Callers test it, so every step is checked here.
+read_ledger_for_close() {
+  local exists
+
+  exists=$(privileged_probe exists "$installation_conf") || return 2
+  if [[ $exists == "no" ]]; then
+    recorded=()
+    return 1
+  fi
+  if ! load_recorded_stages; then
+    echo "Error: the stage ledger $installation_conf could not be read, or is invalid; the rollback stays open." >&2
+    echo "Fix or repair it ('omarchy overlay register --repair <stage>...' or './bin/omarchy-overlay-setup core --repair'), then run 'omarchy overlay setup display-manager-rollback' again." >&2
+    return 2
+  fi
+}
+
+# Closes a restored transaction: the ledger stops recording display-manager,
+# published durably (its rename and directory flush both succeed), and only
+# then is the active record removed and that removal flushed. Each step is safe
+# to repeat: the ledger is republished on every close, so one whose flush
+# failed is flushed by the retry before the active record goes.
+close_display_manager_rollback() {
+  local transaction_id="$1" ledger=0
+
+  # A ledger that cannot be read or validated keeps the transaction open: it
+  # is never taken as one with nothing to update.
+  read_ledger_for_close || ledger=$?
+  case $ledger in
+    0)
+      unset 'recorded[display-manager]'
+      if ! cmp -s "$checkout/default/wayland-sessions/omarchy.desktop" \
+        "$(system_path /usr/local/share/wayland-sessions/omarchy.desktop)"; then
+        unset 'recorded[session-entry]'
+      fi
+      write_recorded_stages || return 1
+      ;;
+    1) ;;
+    *) return 1 ;;
+  esac
+
   rm -f "$display_manager_active_file"
-  echo "    restored prior SDDM files and default target; attempted to restore the enabled state"
-  echo "    retained packages: sddm qt6-wayland (safe, inert when the service is disabled)"
+  flush_user_paths "$display_manager_state_root"
+  echo "    restored the prior display manager, files, and default target"
+  if display_manager_transaction_uses_greetd "$transaction_id"; then
+    echo "    retained packages: greetd (safe, inert when the service is disabled)"
+  else
+    echo "    retained packages: sddm qt6-wayland (safe, inert when the service is disabled)"
+  fi
 }
 
 # The product uses the four-face basic package to keep fresh installs small.
@@ -829,8 +1595,10 @@ load_recorded_stages() {
   done
 }
 
-write_recorded_stages() {
-  local descriptor stage separator=""
+# The ledger for the stages in the recorded array, as write_recorded_stages
+# writes it; empty when no stage is recorded.
+render_recorded_stages() {
+  local stage separator=""
   local stage_csv=""
 
   for stage in "${known_stages[@]}"; do
@@ -839,19 +1607,32 @@ write_recorded_stages() {
       separator=,
     fi
   done
-  if [[ -z $stage_csv ]]; then
+  [[ -n $stage_csv ]] || return 0
+  printf 'OMARCHY_INSTALLATION=desktop_overlay\nOMARCHY_DESKTOP_OWNER=%s\nOMARCHY_DESKTOP_STAGES=%s\n' \
+    "$current_user" "$stage_csv"
+}
+
+# Replaces the ledger in one rename, on disk before and after, so a failure
+# or crash leaves the old ledger or the new one, never a partial one.
+# Callers test it, which turns errexit off inside: every step is checked, and
+# a ledger that did not render completely is never published.
+write_recorded_stages() {
+  local descriptor published=0
+
+  descriptor=$(mktemp) || return 1
+  if ! render_recorded_stages >"$descriptor"; then
+    rm -f "$descriptor"
+    echo "Error: could not render the desktop-overlay stage ledger; the ledger is unchanged." >&2
+    return 1
+  fi
+  if [[ ! -s $descriptor ]]; then
+    rm -f "$descriptor"
     echo "Error: refusing to write an empty desktop-overlay stage ledger." >&2
     return 1
   fi
-
-  descriptor=$(mktemp)
-  printf 'OMARCHY_INSTALLATION=desktop_overlay\nOMARCHY_DESKTOP_OWNER=%s\nOMARCHY_DESKTOP_STAGES=%s\n' \
-    "$current_user" "$stage_csv" >"$descriptor"
-  if ! sudo install -Dm644 "$descriptor" "$installation_conf"; then
-    rm -f "$descriptor"
-    return 1
-  fi
+  publish_system_file 644 "$descriptor" "$installation_conf" || published=$?
   rm -f "$descriptor"
+  return "$published"
 }
 
 record_selected_stages() {
@@ -940,7 +1721,10 @@ probe_registration_stage() {
       ;;
     display-manager)
       display_manager_configured || {
-        echo "Error: cannot register stage 'display-manager'; SDDM is not fully configured." >&2
+        echo "Error: cannot register stage 'display-manager'; the greetd login screen is not fully configured." >&2
+        if display_manager_legacy_active; then
+          echo "An earlier release's SDDM login cannot be adopted: register without display-manager, roll it back with 'omarchy overlay setup display-manager-rollback', then run 'omarchy overlay setup display-manager'." >&2
+        fi
         return 1
       }
       transaction_id=$(display_manager_transaction_id || true)
@@ -970,7 +1754,11 @@ mark_overlay_migration_baseline() {
     [[ -f $migration ]] || continue
     touch "$state_dir/${migration##*/}"
   done
+  # The markers are on disk before the sentinel says the baseline is complete;
+  # without the sentinel, a rerun marks them all again.
+  flush_user_paths "$state_dir" || return 1
   touch "$baseline_marker"
+  flush_user_paths "$baseline_marker" "$state_dir" || return 1
 }
 
 # Product status takes precedence over a stale overlay descriptor. Mutation
@@ -1085,7 +1873,11 @@ if stage_selected status; then
   fi
   echo "  session-entry: $state"
   if display_manager_configured; then
-    state="configured and enabled"
+    state="configured and enabled (greetd login screen)"
+  elif login_publication_pending; then
+    state="update to the login screen unfinished (switch or systemd reload pending); 'omarchy overlay setup display-manager' finishes it"
+  elif display_manager_legacy_active && systemctl is-enabled --quiet sddm.service 2>/dev/null; then
+    state="SDDM login from an earlier release, still in use; roll it back with 'omarchy overlay setup display-manager-rollback' before setting up greetd"
   else
     state="not configured"
   fi
@@ -1095,7 +1887,10 @@ if stage_selected status; then
     state+="; not recorded"
   fi
   echo "  display-manager: $state"
-  if transaction_id=$(display_manager_transaction_id 2>/dev/null) && validate_display_manager_transaction "$transaction_id"; then
+  if transaction_id=$(display_manager_transaction_id 2>/dev/null) &&
+    [[ -e $display_manager_state_root/transactions/$transaction_id/rolled-back-at ]]; then
+    echo "  display-manager-rollback: transaction $transaction_id restored but not closed; run 'omarchy overlay setup display-manager-rollback' again (repair the ledger first if it cannot be read)"
+  elif transaction_id=$(display_manager_transaction_id 2>/dev/null) && validate_display_manager_transaction "$transaction_id"; then
     echo "  display-manager-rollback: available (transaction $transaction_id)"
   elif [[ -f $display_manager_active_file ]]; then
     echo "  display-manager-rollback: invalid active record"
@@ -1108,6 +1903,18 @@ if stage_selected status; then
 fi
 
 # --- Everything below acts on the system.
+
+# A rollback that restored everything but has not closed is finished first;
+# nothing else may build on its transaction meanwhile.
+# Repairing the ledger is the exception: a close that cannot read its ledger
+# waits for exactly that.
+if ! stage_selected display-manager-rollback && ! { [[ $operation == "register" ]] && (( repair_registration )); } &&
+  (( ! setup_core_repair )) && transaction_id=$(display_manager_transaction_id 2>/dev/null) &&
+  [[ -e $display_manager_state_root/transactions/$transaction_id/rolled-back-at ]]; then
+  echo "Error: the display-manager rollback of transaction $transaction_id has not finished closing." >&2
+  echo "Run 'omarchy overlay setup display-manager-rollback' to finish it first." >&2
+  exit 1
+fi
 
 if stage_selected config; then
   # The same normalization and validation omarchy-theme-set applies, so every
@@ -1167,8 +1974,14 @@ if (( setup_core_repair )); then
     exit 1
   fi
   if load_recorded_stages >/dev/null 2>&1; then
-    echo "Error: $installation_conf already contains a valid overlay ledger; run setup core without --repair." >&2
-    exit 1
+    # A repair that wrote its core-only ledger and then failed is finished by
+    # running it again; any other valid ledger is not this command's to replace.
+    repaired_ledger=$(recorded=([core]=1); render_recorded_stages)
+    if [[ $(<"$installation_conf") != "$repaired_ledger" ]]; then
+      echo "Error: $installation_conf already contains a valid overlay ledger; run setup core without --repair." >&2
+      exit 1
+    fi
+    setup_core_repair_finishing=1
   fi
 fi
 
@@ -1213,7 +2026,10 @@ if [[ $operation == "setup" && -z ${selected[status]:-} && -z ${selected[display
 fi
 
 if [[ $operation == "register" ]]; then
-  if [[ -e $installation_conf ]] && (( ! repair_registration )); then
+  # A registration that wrote this exact ledger and then failed is finished by
+  # running it again; any other existing ledger needs setup stages or --repair.
+  if [[ -e $installation_conf ]] && (( ! repair_registration )) &&
+    [[ $(<"$installation_conf") != "$(recorded=(); for stage in "${!selected[@]}"; do recorded[$stage]=1; done; render_recorded_stages)" ]]; then
     echo "Error: $installation_conf already exists; use setup stages to extend a registered overlay, or register --repair to replace a stale descriptor." >&2
     exit 1
   fi
@@ -1253,6 +2069,25 @@ if [[ $operation == "register" ]]; then
 fi
 
 if stage_selected display-manager-rollback; then
+  # A rollback that removed its active record but could not flush that removal
+  # has nothing left to do but the flush. That needs the ledger read and
+  # confirmed without the stage: one that cannot be read is an error, and one
+  # that still records the stage is a real loss of the rollback record.
+  if [[ ! -e $display_manager_active_file ]]; then
+    sudo -v
+    ledger=0
+    read_ledger_for_close || ledger=$?
+    if (( ledger == 2 )); then
+      exit 1
+    fi
+    if (( ledger == 1 )) || [[ -z ${recorded[display-manager]:-} ]]; then
+      if [[ -d $display_manager_state_root ]]; then
+        flush_user_paths "$display_manager_state_root"
+      fi
+      echo "No display-manager rollback is active; nothing to roll back."
+      exit 0
+    fi
+  fi
   transaction_id=$(display_manager_transaction_id || true)
   if [[ -z $transaction_id ]] || ! validate_display_manager_transaction "$transaction_id"; then
     echo "Error: no valid active display-manager rollback record exists." >&2
@@ -1261,18 +2096,6 @@ if stage_selected display-manager-rollback; then
   fi
   sudo -v
   rollback_display_manager
-  if [[ -e $installation_conf ]]; then
-    if load_recorded_stages; then
-      unset 'recorded[display-manager]'
-      if ! cmp -s "$checkout/default/wayland-sessions/omarchy.desktop" \
-        "$(system_path /usr/local/share/wayland-sessions/omarchy.desktop)"; then
-        unset 'recorded[session-entry]'
-      fi
-      write_recorded_stages
-    else
-      echo "Warning: the invalid installation descriptor was left unchanged; repair it separately with 'omarchy overlay register --repair <stage>...'." >&2
-    fi
-  fi
   exit 0
 fi
 
@@ -1292,6 +2115,16 @@ if stage_selected display-manager && [[ $operation != "packages" && $operation !
     exit 1
   fi
   preflight_display_manager
+  # An earlier release's SDDM login keeps working from its own copies. Updates
+  # leave it as it is; switching to greetd is the explicit setup stage.
+  if [[ $operation == "artifacts" ]] && display_manager_legacy_active; then
+    if (( ! check_artifacts )); then
+      echo "==> display-manager"
+      echo "    leaves as it is: the SDDM login an earlier release set up, which keeps working"
+      echo "    to switch to greetd: omarchy overlay setup display-manager-rollback, then omarchy overlay setup display-manager"
+    fi
+    unset 'selected[display-manager]'
+  fi
 fi
 
 if [[ $operation == "artifacts" ]]; then
@@ -1335,6 +2168,13 @@ fi
 # --- Packages for every selected package stage, in one transaction.
 packages=()
 package_stage_selected=0
+# An earlier release's SDDM login keeps the packages it was set up with; greetd
+# comes with the explicit switch to it, not with an update.
+if [[ $operation == "packages" ]] && stage_selected display-manager && display_manager_legacy_active; then
+  echo "==> display-manager"
+  echo "    leaves as it is: the SDDM login an earlier release set up; greetd comes with 'omarchy overlay setup display-manager' once that is rolled back"
+  unset 'selected[display-manager]'
+fi
 if [[ $operation != "artifacts" ]]; then
   for stage in "${package_stages[@]}"; do
     if stage_selected "$stage"; then
@@ -1522,7 +2362,7 @@ fi
 # so capture the baseline immediately before either stage writes that file.
 if stage_selected display-manager; then
   echo "==> display-manager"
-  echo "    rollback: records the prior SDDM files, enabled state, and default target before configuration"
+  echo "    rollback: records the prior login files, enabled display managers, and default target before configuration"
   begin_display_manager_transaction
 fi
 
@@ -1530,10 +2370,10 @@ fi
 if stage_selected session-entry; then
   echo "==> session-entry"
   echo "    writes: /usr/local/share/wayland-sessions/omarchy.desktop"
-  sudo install -Dm644 "$checkout/default/wayland-sessions/omarchy.desktop" "$(system_path /usr/local/share/wayland-sessions/omarchy.desktop)"
+  publish_login_file 644 "$checkout/default/wayland-sessions/omarchy.desktop" /usr/local/share/wayland-sessions/omarchy.desktop
 fi
 
-# --- display-manager: explicit SDDM integration. It runs after the independent
+# --- display-manager: explicit greetd login screen. It runs after the independent
 # session entry, using the baseline recorded immediately before that entry was
 # written. The service is enabled, never started in-place.
 if stage_selected display-manager; then
@@ -1545,31 +2385,52 @@ if [[ $operation == "artifacts" ]]; then
 fi
 
 if (( setup_core_repair )); then
-  descriptor_backup="$installation_conf.omarchy-overlay-repair.$(date +%s%N).bak"
   probe_registration_stage core
   recorded=()
   recorded[core]=1
   mark_overlay_migration_baseline
-  sudo mv -- "$installation_conf" "$descriptor_backup"
+  # The invalid descriptor stays in place, copied aside on disk, until the
+  # repaired one replaces it in one rename.
+  if (( ! setup_core_repair_finishing )); then
+    descriptor_backup="$installation_conf.omarchy-overlay-repair.$(date +%s%N).bak"
+    sudo cp -a -- "$installation_conf" "$descriptor_backup"
+    flush_paths "$descriptor_backup" "${installation_conf%/*}"
+  fi
+  # write_recorded_stages says whether the original is still in place, or the
+  # repaired ledger is and a rerun finishes the repair.
   if ! write_recorded_stages; then
-    sudo mv -- "$descriptor_backup" "$installation_conf"
-    echo "Error: could not write the repaired overlay descriptor; restored the original from $descriptor_backup." >&2
+    echo "Error: could not finish writing the repaired overlay descriptor." >&2
     exit 1
   fi
   echo "Repaired desktop-overlay registration in $installation_conf"
-  echo "Previous descriptor: $descriptor_backup"
+  if (( ! setup_core_repair_finishing )); then
+    echo "Previous descriptor: $descriptor_backup"
+  fi
   exit 0
 fi
 
 record_selected_stages
 
+# The login screen takes the theme's colors through the grant just installed,
+# which needs the ledger above to know this is an overlay.
+if stage_selected display-manager && (( login_colors_grant )); then
+  echo "==> display-manager: coloring the login screen with the current theme"
+  if ! OMARCHY_INSTALLATION_CONF_PATH="$installation_conf" omarchy-theme-set-splash; then
+    echo "Warning: could not color the login screen; the next theme change tries again." >&2
+  fi
+fi
+if stage_selected display-manager; then
+  echo "The greetd login screen takes over at the next boot."
+fi
+
 cat <<'DONE'
 
 Left unconfigured, deliberately: bootloader, initramfs, Secure Boot,
 encryption, storage, Snapper, general system services, and the
-omarchy/omarchy-settings packages. SDDM is configured and enabled only when
-the explicit display-manager stage is selected. The optional user units a
-packaged install enables (bluetooth pairing agent, sleep lock, ...) were not
-set up either; see install/user/first-run/enable-user-units.sh for that list.
+omarchy/omarchy-settings packages. greetd's login screen is configured and
+enabled only when the explicit display-manager stage is selected. The optional
+user units a packaged install enables (bluetooth pairing agent, sleep lock,
+...) were not set up either; see install/user/first-run/enable-user-units.sh
+for that list.
 Run "omarchy overlay status" to see what is and isn't in place.
 DONE
