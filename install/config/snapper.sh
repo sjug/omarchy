@@ -42,9 +42,13 @@ printf '%s\n' 'SNAPPER_CONFIGS="root"' >"$SNAPPER_CONF_PATH"
 chmod 0644 "$SNAPPER_CONF_PATH"
 
 systemctl disable --now snapper-timeline.timer >/dev/null 2>&1 || true
+# Limine lists snapshots through limine-snapper-sync. systemd-boot's snapshot
+# entries come from omarchy-boot-sync instead. Neither boots a thin-LVM XFS
+# snapshot, so that backend keeps Limine's Btrfs snapshot sync off.
+units=(snapper-cleanup.timer)
 if [[ $SNAPPER_BACKEND == "lvm_xfs" ]]; then
   systemctl disable --now limine-snapper-sync.service limine-snapper-sync.path >/dev/null 2>&1 || true
-  systemctl enable --now snapper-cleanup.timer >/dev/null 2>&1 || true
-else
-  systemctl enable --now snapper-cleanup.timer limine-snapper-sync.service >/dev/null 2>&1 || true
+elif [[ $(omarchy-boot-backend) == "limine" ]]; then
+  units+=(limine-snapper-sync.service)
 fi
+systemctl enable --now "${units[@]}" >/dev/null 2>&1 || true

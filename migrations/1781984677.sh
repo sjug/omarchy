@@ -24,25 +24,28 @@ unit_active() {
 
 needs_repair=0
 storage_backend=""
+snapper_root_config="${OMARCHY_SNAPPER_ROOT_CONFIG:-/etc/snapper/configs/root}"
 
 if [[ -f /etc/omarchy/storage.conf ]]; then
   storage_backend=$(awk -F= '$1 == "OMARCHY_STORAGE_BACKEND" { print $2 }' /etc/omarchy/storage.conf)
 fi
-if [[ -z $storage_backend ]] && grep -Fqx 'FSTYPE="lvm(xfs)"' /etc/snapper/configs/root 2>/dev/null; then
+if [[ -z $storage_backend ]] && grep -Fqx 'FSTYPE="lvm(xfs)"' "$snapper_root_config" 2>/dev/null; then
   storage_backend="lvm_xfs"
 fi
 
-[[ -f /etc/snapper/configs/root ]] || needs_repair=1
+[[ -f $snapper_root_config ]] || needs_repair=1
 
 if ! unit_enabled snapper-cleanup.timer || ! unit_active snapper-cleanup.timer; then
   needs_repair=1
 fi
 
+# Mirror install/config/snapper.sh, which keeps limine-snapper-sync.service off
+# on LVM/XFS and otherwise only enables it when the active boot backend is limine.
 if [[ $storage_backend == "lvm_xfs" ]]; then
   if unit_enabled limine-snapper-sync.service || unit_active limine-snapper-sync.service; then
     needs_repair=1
   fi
-else
+elif [[ $(omarchy-boot-backend 2>/dev/null || true) == "limine" ]]; then
   if ! unit_enabled limine-snapper-sync.service || ! unit_active limine-snapper-sync.service; then
     needs_repair=1
   fi
