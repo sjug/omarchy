@@ -42,7 +42,7 @@ recorded_stage() {
 
 for stage in "${recorded_stages[@]}"; do
   case "$stage" in
-    core|audio|files|connectivity|capture|power|display-manager)
+    core|audio|files|connectivity|capture|power|tpm-access|display-manager)
       package_stages+=("$stage")
       ;;
   esac
@@ -50,6 +50,9 @@ done
 
 if recorded_stage lock; then
   artifact_stages+=(lock)
+fi
+if recorded_stage tpm-access; then
+  artifact_stages+=(tpm-access)
 fi
 if recorded_stage display-manager; then
   artifact_stages+=(display-manager)

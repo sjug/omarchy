@@ -6,7 +6,7 @@
 set -euo pipefail
 
 installation_conf="${OMARCHY_INSTALLATION_CONF_PATH:-/etc/omarchy/installation.conf}"
-known_stages=(core link config audio files connectivity capture power lock session-entry display-manager)
+known_stages=(core link config audio files connectivity capture power lock tpm-access session-entry display-manager)
 
 descriptor_value() {
   local key="$1"

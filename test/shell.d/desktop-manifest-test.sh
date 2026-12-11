@@ -47,7 +47,7 @@ pass "desktop manifest lists each package once"
 # must be exactly the stages omarchy-overlay-setup knows, and none may be
 # empty — the command installs by group, so an orphan or a typo'd group name
 # silently drops packages from every stage.
-expected_groups="audio capture connectivity core display-manager files power"
+expected_groups="audio capture connectivity core display-manager files power tpm-access"
 actual_groups=$(awk '/^# group: /{print $3}' "$ROOT/install/omarchy-desktop.packages" | sort | tr '\n' ' ' | sed 's/ $//')
 [[ $actual_groups == "$expected_groups" ]] ||
   fail "manifest groups match the setup stages" "expected: $expected_groups; got: $actual_groups"
@@ -59,7 +59,7 @@ orphans=$(awk '
 ' "$ROOT/install/omarchy-desktop.packages")
 [[ -z $orphans ]] || fail "every manifest package belongs to a group" "before first group marker: $orphans"
 
-for group in core audio files connectivity capture power display-manager; do
+for group in core audio files connectivity capture power tpm-access display-manager; do
   group_count=$(awk -v group="$group" '
     /^# group: / { in_group = ($3 == group); next }
     { sub(/[[:space:]]*#.*$/, "") }

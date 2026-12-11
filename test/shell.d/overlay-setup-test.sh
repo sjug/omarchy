@@ -76,6 +76,8 @@ bluez
 grim
 # group: power
 brightnessctl
+# group: tpm-access
+ssh-tpm-agent
 # group: display-manager
 greetd
 PKGS
@@ -873,6 +875,62 @@ if (( $(wc -l <"$sudo_log") != 1 + 2 * published_file )); then
   fail "session-entry primes sudo and publishes exactly the session entry and the stage ledger" "$(<"$sudo_log")"
 fi
 pass "lock and session-entry are independent opt-in stages"
+
+# --- tpm-access is an explicit opt-in: ssh-tpm-agent and upstream's udev rule,
+# applied at once where there is a TPM and refused where there is none. Updates
+# keep the rule current without touching udev while it already is.
+mkdir -p "$fake_checkout/etc/udev/rules.d"
+cp "$ROOT/etc/udev/rules.d/71-omarchy-tpm-uaccess.rules" "$fake_checkout/etc/udev/rules.d/"
+tpm_rule="$system_root/etc/udev/rules.d/71-omarchy-tpm-uaccess.rules"
+reset_run
+printf '[omarchy]\nServer = x\n' >"$pacman_conf"
+seed_registration core
+if OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages" run_setup tpm-access >"$test_tmp/tpm.out" 2>&1; then
+  fail "tpm-access sets up a computer without a TPM"
+fi
+grep -q 'no /dev/tpmrm0' "$test_tmp/tpm.out" && [[ ! -e $tpm_rule ]] && ! grep -q 'pacman' "$sudo_log" ||
+  fail "tpm-access changes something before refusing a computer without a TPM" "$(<"$test_tmp/tpm.out")"
+mkdir -p "$system_root/dev" "$system_root/run/udev"
+: >"$system_root/dev/tpmrm0"
+OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages" run_setup tpm-access >"$test_tmp/tpm.out" 2>&1 ||
+  fail "tpm-access setup fails on a computer with a TPM" "$(<"$test_tmp/tpm.out")"
+grep -qx 'pacman -Syu --needed ssh-tpm-agent' "$sudo_log" || fail "tpm-access installs ssh-tpm-agent" "$(<"$sudo_log")"
+cmp -s "$ROOT/etc/udev/rules.d/71-omarchy-tpm-uaccess.rules" "$tpm_rule" || fail "tpm-access installs upstream's udev rule unchanged"
+assert_log_order "tpm-access applies the rule it published at once" \
+  "^mv -fT -- $system_root/etc/udev/rules.d/.71-omarchy-tpm-uaccess.rules.omarchy-new $tpm_rule\$" \
+  "^udevadm control --reload\$" \
+  "^udevadm trigger --settle --action=change $system_root/dev/tpmrm0\$"
+grep -qx 'OMARCHY_DESKTOP_STAGES=core,tpm-access' "$system_root/etc/omarchy/installation.conf" ||
+  fail "tpm-access is recorded" "$(<"$system_root/etc/omarchy/installation.conf")"
+: >"$sudo_log"
+OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages ssh-tpm-agent" run_setup artifacts tpm-access >/dev/null
+if grep -q 'udevadm' "$sudo_log"; then
+  fail "an update triggers udev for a rule that has not changed" "$(<"$sudo_log")"
+fi
+echo '# edited' >>"$tpm_rule"
+: >"$sudo_log"
+OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages ssh-tpm-agent" run_setup artifacts tpm-access >/dev/null
+cmp -s "$ROOT/etc/udev/rules.d/71-omarchy-tpm-uaccess.rules" "$tpm_rule" &&
+  grep -qx "udevadm trigger --settle --action=change $system_root/dev/tpmrm0" "$sudo_log" ||
+  fail "an update does not restore and reapply a rule that drifted" "$(<"$sudo_log")"
+# A run that changes the rule and stops before udev applies it is finished by
+# the next one, although the rule already matches by then, and only once.
+echo '# edited again' >>"$tpm_rule"
+if OMARCHY_TEST_SUDO_FAIL='^udevadm trigger' OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages ssh-tpm-agent" \
+  run_setup artifacts tpm-access >/dev/null 2>&1; then
+  fail "an update whose udev trigger failed succeeds"
+fi
+cmp -s "$ROOT/etc/udev/rules.d/71-omarchy-tpm-uaccess.rules" "$tpm_rule" || fail "the failed update did not publish the rule"
+: >"$sudo_log"
+OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages ssh-tpm-agent" run_setup artifacts tpm-access >/dev/null
+grep -qx "udevadm trigger --settle --action=change $system_root/dev/tpmrm0" "$sudo_log" ||
+  fail "a retry leaves the activation an earlier run owed undone" "$(<"$sudo_log")"
+: >"$sudo_log"
+OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages ssh-tpm-agent" run_setup artifacts tpm-access >/dev/null
+if grep -q 'udevadm' "$sudo_log"; then
+  fail "a finished activation is owed again" "$(<"$sudo_log")"
+fi
+pass "tpm-access installs the TPM agent and its access rule only where there is a TPM, and updates keep the rule current"
 
 # The session entry and the stage ledger are each replaced in one flushed
 # rename: a failure before the rename leaves the old file live, and a rerun

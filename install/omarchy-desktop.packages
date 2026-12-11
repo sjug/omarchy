@@ -8,7 +8,8 @@
 # verify packages from the Omarchy repo.
 # The default stages deliberately exclude boot, storage, and broad system
 # integration packages (limine, snapper, plymouth, docker, ufw, ...). The
-# display-manager group is a named opt-in and is not included by "all".
+# display-manager and tpm-access groups are named opt-ins and are not included
+# by "all".
 #
 # "# group: <name>" markers split the set into the stages
 # omarchy-overlay-setup installs independently.
@@ -134,6 +135,12 @@ asdcontrol
 brightnessctl
 ddcutil
 omarchy-power-profiles-daemon
+
+# group: tpm-access
+# Optional TPM-held SSH keys: the agent behind Setup > Security > SSH. Kept out
+# of "all" because the stage also gives the user logged in at the computer
+# access to the TPM, which ssh-tpm-agent needs to sign with its keys.
+ssh-tpm-agent
 
 # group: display-manager
 # Optional graphical login: greetd running Omarchy's login screen. Kept out of

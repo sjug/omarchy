@@ -57,6 +57,13 @@ idempotent. The rollback stage consumes its active transaction when complete:
   power          Brightness and power-profile controls.
   lock           Lock-screen PAM services (/etc/pam.d/omarchy-lock-*) via
                  omarchy-apply-lock. Explicit opt-in.
+  tpm-access     The TPM SSH agent (ssh-tpm-agent) and upstream's udev rule
+                 (/etc/udev/rules.d/71-omarchy-tpm-uaccess.rules), applied at
+                 once. While an account is logged in at the computer, it lets
+                 that account use the TPM through /dev/tpmrm0 from any of its
+                 processes, SSH sessions included; a login only over SSH gets
+                 no access. Needs a TPM 2.0. Never switches the SSH agent;
+                 'omarchy security ssh agent' does that. Explicit opt-in.
   session-entry  Greeter session file under
                  /usr/local/share/wayland-sessions/. Explicit opt-in.
   display-manager
@@ -116,8 +123,8 @@ Modes:
                        without reapplying any stage files. Core reconciliation
                        restores an absent [omarchy] stanza and pinned key first.
   artifacts            Reconcile already-recorded static system artifacts for
-                       lock, session-entry, or display-manager without a
-                       package transaction. Display-manager artifacts preserve
+                       lock, tpm-access, session-entry, or display-manager
+                       without a package transaction. Display-manager artifacts preserve
                        the enabled display manager, the default target, and
                        greetd's login user and autologin, and leave an
                        earlier release's SDDM login as it is.
@@ -157,9 +164,9 @@ installation_conf="${OMARCHY_INSTALLATION_CONF_PATH:-$(system_path /etc/omarchy/
 omarchy_signing_key="40DFB630FF42BCFFB047046CF0134EE680CAC571"
 current_user=$(id -un)
 
-package_stages=(core audio files connectivity capture power display-manager)
+package_stages=(core audio files connectivity capture power tpm-access display-manager)
 all_stages=(core link config audio files connectivity capture power lock session-entry)
-known_stages=(core link config audio files connectivity capture power lock session-entry display-manager)
+known_stages=(core link config audio files connectivity capture power lock tpm-access session-entry display-manager)
 
 # Only configuration the desktop these stages install actually reads.
 # Everything else under config/ changes unrelated application behavior
@@ -213,7 +220,7 @@ while (($#)); do
       usage
       exit 0
       ;;
-    core|link|config|audio|files|connectivity|capture|power|lock|session-entry|display-manager|display-manager-rollback|status)
+    core|link|config|audio|files|connectivity|capture|power|lock|tpm-access|session-entry|display-manager|display-manager-rollback|status)
       selected[$1]=1
       shift
       ;;
@@ -282,7 +289,7 @@ if [[ $operation != "setup" ]]; then
     done
   elif [[ $operation == "artifacts" ]]; then
     for stage in "${!selected[@]}"; do
-      if [[ $stage != "lock" && $stage != "session-entry" && $stage != "display-manager" ]]; then
+      if [[ $stage != "lock" && $stage != "tpm-access" && $stage != "session-entry" && $stage != "display-manager" ]]; then
         echo "Error: artifacts cannot reconcile stage '$stage'." >&2
         exit 1
       fi
@@ -362,6 +369,12 @@ ensure_overlay_package_source() {
 stage_selected() {
   [[ -n ${selected[$1]:-} ]]
 }
+
+# The tpm-access stage's one system file: upstream's rule, installed unchanged
+# at the path the product package uses, and the device it tags.
+tpm_rule=/etc/udev/rules.d/71-omarchy-tpm-uaccess.rules
+tpm_rule_source="$checkout$tpm_rule"
+tpm_device=$(system_path /dev/tpmrm0)
 
 # Compatibility path: existing desktop installations keep their original
 # rollback here. Renaming the command must never orphan those transactions.
@@ -1714,7 +1727,7 @@ probe_registration_stage() {
     fi
   done
 
-  if (( is_package_stage )) && [[ $stage != "display-manager" ]]; then
+  if (( is_package_stage )) && [[ $stage != "tpm-access" && $stage != "display-manager" ]]; then
     return 0
   fi
 
@@ -1734,6 +1747,12 @@ probe_registration_stage() {
     lock)
       [[ -f $(system_path /etc/pam.d/omarchy-lock-password) ]] || {
         echo "Error: cannot register stage 'lock'; its PAM service is absent." >&2
+        return 1
+      }
+      ;;
+    tpm-access)
+      cmp -s "$tpm_rule_source" "$(system_path "$tpm_rule")" || {
+        echo "Error: cannot register stage 'tpm-access'; its udev rule is absent or does not match this checkout." >&2
         return 1
       }
       ;;
@@ -1886,6 +1905,19 @@ if stage_selected status; then
     state+="; not recorded"
   fi
   echo "  lock: $state"
+  if [[ ! -f $(system_path "$tpm_rule") ]]; then
+    state="udev rule absent"
+  elif cmp -s "$tpm_rule_source" "$(system_path "$tpm_rule")"; then
+    state="udev rule present"
+  else
+    state="udev rule differs from this checkout"
+  fi
+  if stage_recorded tpm-access; then
+    state+="; recorded"
+  else
+    state+="; not recorded"
+  fi
+  echo "  tpm-access: $state"
   if [[ -f $(system_path /usr/local/share/wayland-sessions/omarchy.desktop) ]]; then
     state="present"
   else
@@ -2163,6 +2195,17 @@ if [[ $operation == "artifacts" ]]; then
   fi
 fi
 
+if stage_selected tpm-access; then
+  if [[ ! -f $tpm_rule_source ]]; then
+    echo "Error: tpm-access artifact source is missing: $tpm_rule_source" >&2
+    exit 1
+  fi
+  if [[ $operation == "setup" && ! -e $tpm_device ]]; then
+    echo "Error: tpm-access needs a TPM 2.0, and this computer has no /dev/tpmrm0." >&2
+    exit 1
+  fi
+fi
+
 # Update-time preflight intentionally runs before package reconciliation. It
 # validates checkout sources and rollback integrity, but does not require the
 # packages that the next step is responsible for restoring.
@@ -2381,6 +2424,33 @@ if stage_selected lock; then
   echo "==> lock"
   echo "    writes: /etc/pam.d/omarchy-lock-* (new PAM services; nothing existing is modified)"
   omarchy-apply-lock
+fi
+
+# --- tpm-access: explicit opt-in TPM access for the account at the computer.
+# The rule only tags the device on a udev event, which otherwise waits for the
+# next boot, so setup, or an update that changes the rule, triggers one. That
+# is owed from before the rule changes until udev has reloaded and triggered,
+# so a run that stops in between is finished by the next one, even though the
+# rule already matches by then.
+if stage_selected tpm-access; then
+  tpm_activation_owed="$HOME/.local/state/omarchy/desktop-overlay/tpm-access-activation-owed"
+  echo "==> tpm-access"
+  echo "    writes: $tpm_rule (the account logged in at this computer may use /dev/tpmrm0)"
+  if [[ $operation == "setup" ]] || ! cmp -s "$tpm_rule_source" "$(system_path "$tpm_rule")"; then
+    mkdir -p "${tpm_activation_owed%/*}"
+    : >"$tpm_activation_owed"
+    flush_user_paths "$tpm_activation_owed" "${tpm_activation_owed%/*}"
+  fi
+  publish_login_file 644 "$tpm_rule_source" "$tpm_rule"
+  if [[ -e $tpm_activation_owed ]]; then
+    # Without a running udev, the boot that starts it applies the rule.
+    if [[ -e $tpm_device && -d $(system_path /run/udev) ]]; then
+      sudo udevadm control --reload
+      sudo udevadm trigger --settle --action=change "$tpm_device"
+    fi
+    rm -f "$tpm_activation_owed"
+    flush_user_paths "${tpm_activation_owed%/*}"
+  fi
 fi
 
 # A display-manager run owns the session entry as part of its rollback boundary,

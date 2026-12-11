@@ -87,7 +87,7 @@ chmod +x "$stub_bin/omarchy-installation-type"
 
 cat >"$stub_bin/omarchy-overlay-stages" <<'SH'
 #!/bin/bash
-printf '%s\n' core link config audio files connectivity capture power lock session-entry display-manager
+printf '%s\n' core link config audio files connectivity capture power lock tpm-access session-entry display-manager
 SH
 chmod +x "$stub_bin/omarchy-overlay-stages"
 
@@ -247,7 +247,7 @@ OMARCHY_OVERLAY_UPDATE_REEXECUTED=1 \
   TEST_CHANGED_CONFIGS=1 \
   run_overlay_update -y >"$test_tmp/out"
 
-expected=$'omarchy-installation-type\nomarchy-overlay-setup\tartifacts\t--check\tlock\tdisplay-manager\nomarchy-overlay-setup\tpackages\tcore\taudio\tfiles\tconnectivity\tcapture\tpower\tdisplay-manager\nomarchy-overlay-setup\tartifacts\tlock\tdisplay-manager\nomarchy-overlay-migrate\nomarchy-hook\tpost-update\nomarchy-shell\t-q\tomarchy.system-update\tclear\nomarchy-update-restart'
+expected=$'omarchy-installation-type\nomarchy-overlay-setup\tartifacts\t--check\tlock\ttpm-access\tdisplay-manager\nomarchy-overlay-setup\tpackages\tcore\taudio\tfiles\tconnectivity\tcapture\tpower\ttpm-access\tdisplay-manager\nomarchy-overlay-setup\tartifacts\tlock\ttpm-access\tdisplay-manager\nomarchy-overlay-migrate\nomarchy-hook\tpost-update\nomarchy-shell\t-q\tomarchy.system-update\tclear\nomarchy-update-restart'
 [[ $(<"$call_log") == "$expected" ]] || fail "overlay update runs only its agreed stage-aware sequence" "$(<"$call_log")"
 grep -q 'omarchy refresh config hypr/hyprland.lua' "$test_tmp/out" || fail "changed Hyprland config gets a manual refresh command" "$(<"$test_tmp/out")"
 grep -q 'omarchy refresh config foot/foot.ini' "$test_tmp/out" || fail "changed Foot config gets a manual refresh command" "$(<"$test_tmp/out")"
@@ -349,7 +349,7 @@ rm -f "$state_dir/.baseline-established"
 if run_overlay_update -y >"$test_tmp/no-baseline.out" 2>"$test_tmp/no-baseline.err"; then
   fail "overlay update accepts missing migration baseline state"
 fi
-grep -q 'omarchy overlay register --repair core link config audio files connectivity capture power lock session-entry display-manager' "$test_tmp/no-baseline.err" ||
+grep -q 'omarchy overlay register --repair core link config audio files connectivity capture power lock tpm-access session-entry display-manager' "$test_tmp/no-baseline.err" ||
   fail "missing update baseline does not print its exact registration repair" "$(<"$test_tmp/no-baseline.err")"
 if grep -q ' fetch$' "$git_log" || grep -q $'^omarchy-overlay-setup\t' "$call_log"; then
   fail "missing migration baseline reaches host preflight, fetch, or system changes" "calls:\n$(<"$call_log")\ngit:\n$(<"$git_log")"
