@@ -151,7 +151,7 @@ expected_guarded_commands=(
   omarchy-migrate
   omarchy-overlay-migrate
   omarchy-overlay-stages
-  omarchy-setup-security-fingerprint
+  omarchy-security-fingerprint
   omarchy-theme-set-splash
   omarchy-update
   omarchy-update-available

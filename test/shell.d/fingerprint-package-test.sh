@@ -127,8 +127,8 @@ STUB
 chmod +x "$scratch/bin/omarchy-apply-fingerprint-pam"
 
 export TEST_LOCK_PAM="$scratch/omarchy-lock-fingerprint"
-setup_script="$scratch/omarchy-setup-security-fingerprint"
-sed "s|/etc/pam.d/omarchy-lock-fingerprint|$TEST_LOCK_PAM|g" "$ROOT/bin/omarchy-setup-security-fingerprint" > "$setup_script"
+setup_script="$scratch/omarchy-security-fingerprint"
+sed "s|/etc/pam.d/omarchy-lock-fingerprint|$TEST_LOCK_PAM|g" "$ROOT/bin/omarchy-security-fingerprint" > "$setup_script"
 chmod +x "$setup_script"
 
 run_setup() {
@@ -303,7 +303,7 @@ pass "a failed verify fails setup, leaving PAM and the lock screen alone"
 # The verify step's results, in fprintd-verify's own format (each with " (done)"
 # or " (not done)"), through the functions setup uses.
 source <(sed -n '/^fprintd_chatter()/,/^}/p;/^enroll_progress()/,/^}/p;/^verify_progress()/,/^}/p' \
-  "$ROOT/bin/omarchy-setup-security-fingerprint")
+  "$ROOT/bin/omarchy-security-fingerprint")
 [[ $(printf '%s\n' 'Using device /net/reactivated/Fprint/Device/0' 'Listing enrolled fingers:' ' - #0: right-index-finger' \
   'Verify started!' 'Verifying: right-index-finger' 'Verify result: verify-retry-scan (not done)' \
   'Verify result: verify-finger-not-centered (not done)' 'Verify result: verify-match (done)' |
@@ -410,7 +410,7 @@ pass "setup summons the fingerprint panel on the desktop and runs in place with 
 : > "$CALL_LOG"
 OMARCHY_PATH="$scratch" "$setup_script" > "$scratch/output" 2>&1 < /dev/null ||
   fail "setup without the panel or a terminal succeeds by opening one" "$(cat "$scratch/output")"
-[[ $(<"$CALL_LOG") == $'shell shell summon omarchy.fingerprint\nterminal omarchy-setup-security-fingerprint --terminal' ]] ||
+[[ $(<"$CALL_LOG") == $'shell shell summon omarchy.fingerprint\nterminal omarchy-security-fingerprint --terminal' ]] ||
   fail "setup without the panel or a terminal opens the terminal setup and nothing else" "$(cat "$CALL_LOG")"
 pass "setup opens a floating terminal when it has neither the panel nor a terminal"
 
@@ -419,6 +419,6 @@ pass "setup opens a floating terminal when it has neither the panel nor a termin
 : > "$CALL_LOG"
 INSTALLATION_TYPE=desktop_overlay SHELL_ANSWER=ok OMARCHY_PATH="$scratch" "$setup_script" > "$scratch/output" 2>&1 < /dev/null ||
   fail "setup on a desktop overlay succeeds by opening a terminal" "$(cat "$scratch/output")"
-[[ $(<"$CALL_LOG") == "terminal omarchy-setup-security-fingerprint --terminal" ]] ||
+[[ $(<"$CALL_LOG") == "terminal omarchy-security-fingerprint --terminal" ]] ||
   fail "setup on a desktop overlay opens the terminal setup without summoning the panel" "$(cat "$CALL_LOG")"
 pass "setup on a desktop overlay runs in a terminal, not the panel"
