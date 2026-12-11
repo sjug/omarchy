@@ -1781,6 +1781,42 @@ grep -q 'retained packages: greetd' <<<"$rollback_output" ||
   fail "rollback states its conservative package-retention boundary" "$rollback_output"
 pass "display-manager rollback gives the next boot back to SDDM, and a retry closes it only after its ledger is on disk"
 
+# --- SDDM's autologin is what its drop-ins and main config say together, in
+# SDDM's own order: an empty User= in sddm.conf turns off the autologin a
+# drop-in names, so greetd signs that user in without it.
+reset_run
+printf '[omarchy]\nServer = x\n' >"$pacman_conf"
+seed_display_manager_prerequisites
+printf 'sddm=enabled\ngreetd=disabled\ndefault=graphical.target\n' >"$systemctl_state"
+mkdir -p "$system_root/etc/systemd/system" "$system_root/etc/sddm.conf.d" "$system_root/etc/greetd"
+ln -s /usr/lib/systemd/system/sddm.service "$system_root/etc/systemd/system/display-manager.service"
+printf '[Autologin]\nUser=%s\nSession=omarchy\n' "$(id -un)" >"$system_root/etc/sddm.conf.d/autologin.conf"
+printf '[Autologin]\nUser=\n' >"$system_root/etc/sddm.conf"
+OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages" run_setup display-manager >"$test_tmp/dm-sddm-conf.out" 2>&1 ||
+  fail "display-manager setup fails with SDDM's main config present" "$(<"$test_tmp/dm-sddm-conf.out")"
+grep -qx "command = \"/usr/local/share/omarchy-overlay/splash/greeter $(id -un)\"" "$system_root/etc/greetd/config.toml" &&
+  ! grep -q '^\[initial_session\]' "$system_root/etc/greetd/config.toml" ||
+  fail "greetd autologs in a drop-in's user that sddm.conf cleared" "$(<"$system_root/etc/greetd/config.toml")"
+pass "greetd carries SDDM's autologin as its drop-ins and main config decide it together"
+
+# --- A deferred install's pending one-boot cleanup marks SDDM's autologin as
+# temporary, so greetd signs that user in without making it permanent.
+reset_run
+printf '[omarchy]\nServer = x\n' >"$pacman_conf"
+seed_display_manager_prerequisites
+printf 'sddm=enabled\ngreetd=disabled\ndefault=graphical.target\n' >"$systemctl_state"
+mkdir -p "$system_root/etc/systemd/system/graphical.target.wants" "$system_root/etc/sddm.conf.d" "$system_root/etc/greetd"
+ln -s /usr/lib/systemd/system/sddm.service "$system_root/etc/systemd/system/display-manager.service"
+ln -s /usr/lib/systemd/system/omarchy-provision-autologin-once.service \
+  "$system_root/etc/systemd/system/graphical.target.wants/omarchy-provision-autologin-once.service"
+printf '[Autologin]\nUser=%s\nSession=omarchy\n' "$(id -un)" >"$system_root/etc/sddm.conf.d/autologin.conf"
+OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages" run_setup display-manager >"$test_tmp/dm-autologin-once.out" 2>&1 ||
+  fail "display-manager setup fails with a pending one-boot autologin" "$(<"$test_tmp/dm-autologin-once.out")"
+grep -qx "command = \"/usr/local/share/omarchy-overlay/splash/greeter $(id -un)\"" "$system_root/etc/greetd/config.toml" &&
+  ! grep -q '^\[initial_session\]' "$system_root/etc/greetd/config.toml" ||
+  fail "greetd makes a pending one-boot autologin permanent" "$(<"$system_root/etc/greetd/config.toml")"
+pass "greetd keeps a pending one-boot autologin temporary"
+
 # --- With nothing of SDDM's to carry over, greetd signs in the overlay's owner
 # without autologin. Rollback still restores its files and target, consumes the
 # transaction, and reports the service-state problem if greetd was removed out

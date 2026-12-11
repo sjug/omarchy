@@ -893,7 +893,8 @@ greetd_config_names_login_screen() {
 # installs the result. It signs in the user, and keeps the autologin, SDDM had;
 # where SDDM named nobody, this overlay's owner, without autologin.
 render_greetd_config() {
-  local out="$1" scratch path sddm_file
+  local out="$1" scratch path sddm_file dir sddm_dir names name cleanup cleanup_pending
+  local -a sddm_paths=() sddm_names=()
 
   scratch=$(mktemp -d)
   # What this stage installs, so the configuration names them.
@@ -901,16 +902,40 @@ render_greetd_config() {
   : >"$scratch/etc/pam.d/omarchy-login"
   : >"$scratch$login_splash_dir/greeter"
   getent passwd >"$scratch/etc/passwd"
-  # SDDM's state directory is private to sddm, so root reads both files into
-  # the user's own scratch copies.
-  for path in /etc/sddm.conf.d/autologin.conf /var/lib/sddm/state.conf; do
+  # Root reads every file omarchy-system-login --from-sddm weighs into the
+  # user's own scratch copies: SDDM's drop-in directories and main config,
+  # where a later file can name or clear the autologin user, and its state
+  # file, private to sddm. The copies keep their names, so the helper reads
+  # them in SDDM's own order, and a file root cannot read stops setup instead
+  # of being left out.
+  for dir in /usr/lib/sddm/sddm.conf.d /etc/sddm.conf.d; do
+    sddm_dir=$(privileged_probe directory "$(system_path "$dir")")
+    [[ $sddm_dir == "yes" ]] || continue
+    names=$(mktemp)
+    sudo find "$(system_path "$dir")/" -mindepth 1 -maxdepth 1 ! -name '.*' -printf '%f\0' >"$names"
+    mapfile -d '' -t sddm_names <"$names"
+    rm -f "$names"
+    for name in "${sddm_names[@]}"; do
+      sddm_paths+=("$dir/$name")
+    done
+  done
+  sddm_paths+=(/etc/sddm.conf /var/lib/sddm/state.conf)
+  for path in "${sddm_paths[@]}"; do
     sddm_file=$(privileged_probe file "$(system_path "$path")")
     if [[ $sddm_file == "yes" ]]; then
       install -d "$scratch${path%/*}"
       # shellcheck disable=SC2024
-      sudo cat "$(system_path "$path")" >"$scratch$path"
+      sudo cat -- "$(system_path "$path")" >"$scratch$path"
     fi
   done
+  # A deferred install's pending one-boot cleanup tells the helper that SDDM's
+  # autologin is temporary. Only its presence matters, a dangling link included.
+  cleanup=/etc/systemd/system/graphical.target.wants/omarchy-provision-autologin-once.service
+  cleanup_pending=$(privileged_probe exists "$(system_path "$cleanup")")
+  if [[ $cleanup_pending == "yes" ]]; then
+    install -d "$scratch${cleanup%/*}"
+    : >"$scratch$cleanup"
+  fi
   omarchy-system-login --root "$scratch" --from-sddm
   if grep -Fqx "command = \"$login_splash_dir/greeter\"" "$scratch/etc/greetd/config.toml"; then
     omarchy-system-login --root "$scratch" "$current_user" 2>/dev/null || true
