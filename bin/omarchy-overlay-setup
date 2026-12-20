@@ -68,7 +68,7 @@ idempotent. The rollback stage consumes its active transaction when complete:
                  /usr/local/share/wayland-sessions/. Explicit opt-in.
   display-manager
                  Install greetd with Omarchy's login screen (the greeter,
-                 its PAM service, the session entry, and upstream's
+                 its PAM services, the session entry, and upstream's
                  wait-for-GPU and after-sleep recovery drop-ins), rendered
                  from this checkout into root-owned copies under
                  /usr/local/share/omarchy-overlay/ and published whole, and
@@ -449,6 +449,7 @@ display_manager_paths=(
   "$(system_path "$login_recover_helper")"
   "$(system_path "$wait_drm_helper")"
   "$(system_path "$login_reload_marker")"
+  "$(system_path /etc/pam.d/greetd-greeter)"
 )
 for login_unit in "${login_unit_targets[@]}"; do
   display_manager_paths+=("$(system_path "$login_unit")")
@@ -466,7 +467,7 @@ validate_display_manager_paths() {
     [[ $path == "$system_root"/* ]] || return 1
     relative=${path#"$system_root"}
     case "$relative" in
-      /etc/greetd/config.toml|/etc/pam.d/omarchy-login|"$login_colors_sudoers"|/var/lib/omarchy/login/colors) ;;
+      /etc/greetd/config.toml|/etc/pam.d/omarchy-login|/etc/pam.d/greetd-greeter|"$login_colors_sudoers"|/var/lib/omarchy/login/colors) ;;
       "$login_splash_dir"|"$login_splash_releases"|"$login_colors_writer"|"$login_recover_helper"|"$wait_drm_helper"|"$login_reload_marker") ;;
       /usr/share/sddm/hyprland.lua|/usr/share/sddm/themes/omarchy|/usr/local/share/wayland-sessions/omarchy.desktop|/var/lib/sddm/state.conf) ;;
       /etc/systemd/system/*)
@@ -629,8 +630,8 @@ render_login_file() {
 # The login screen as this stage installs it, rendered from the checkout into
 # $1: splash/, login-colors, login-recover, and wait-drm as under
 # /usr/local/share/omarchy-overlay, the sessions' PAM service as
-# pam.d/omarchy-login, and the systemd drop-ins under units/ by their target
-# paths.
+# pam.d/omarchy-login, the greeter's own as pam.d/greetd-greeter, and the
+# systemd drop-ins under units/ by their target paths.
 render_login_artifacts() {
   local out="$1" file source index
 
@@ -645,6 +646,7 @@ render_login_artifacts() {
   render_login_file "$checkout/bin/omarchy-system-login-recover" "$out/login-recover" || return 1
   render_login_file "$checkout/bin/omarchy-system-wait-drm" "$out/wait-drm" || return 1
   render_login_file "$checkout/etc/pam.d/omarchy-login" "$out/pam.d/omarchy-login" || return 1
+  render_login_file "$checkout/etc/pam.d/greetd-greeter" "$out/pam.d/greetd-greeter" || return 1
   for index in "${!login_unit_sources[@]}"; do
     install -d "$out/units${login_unit_targets[$index]%/*}" || return 1
     render_login_file "$checkout/etc/systemd/system/${login_unit_sources[$index]}" "$out/units${login_unit_targets[$index]}" || return 1
@@ -980,7 +982,8 @@ display_manager_artifacts_installed() {
     ! cmp -s "$rendered/login-colors" "$(system_path "$login_colors_writer")" ||
     ! cmp -s "$rendered/login-recover" "$(system_path "$login_recover_helper")" ||
     ! cmp -s "$rendered/wait-drm" "$(system_path "$wait_drm_helper")" ||
-    ! cmp -s "$rendered/pam.d/omarchy-login" "$(system_path /etc/pam.d/omarchy-login)"; then
+    ! cmp -s "$rendered/pam.d/omarchy-login" "$(system_path /etc/pam.d/omarchy-login)" ||
+    ! cmp -s "$rendered/pam.d/greetd-greeter" "$(system_path /etc/pam.d/greetd-greeter)"; then
     result=1
   fi
   for unit in "${login_unit_targets[@]}"; do
@@ -990,6 +993,86 @@ display_manager_artifacts_installed() {
   done
   rm -rf "$rendered"
   return "$result"
+}
+
+# yes when the user can see that the absolute path $1 exists, no when it can
+# see that it does not. Fails when a directory on the way cannot be searched:
+# that is not absence.
+user_path_exists() {
+  local path="$1" ancestor
+
+  [[ $path == /* ]] || return 1
+  if [[ -e $path || -L $path ]]; then
+    printf yes
+    return 0
+  fi
+  ancestor=${path%/*}
+  while [[ -n $ancestor && ! -e $ancestor && ! -L $ancestor ]]; do
+    ancestor=${ancestor%/*}
+  done
+  [[ -n $ancestor ]] || ancestor=/
+  # A link that leads nowhere the user can see hides what is behind it.
+  [[ -e $ancestor ]] || return 1
+  [[ ! -d $ancestor || -x $ancestor ]] || return 1
+  printf no
+}
+
+# yes when this overlay's login screen, or a part of it, is on the host,
+# whichever release installed it: one of the files only this stage creates is
+# there, or greetd's configuration runs its greeter. no when none is. Fails
+# when it cannot tell.
+#
+# Unlike display_manager_artifacts_installed it compares nothing with this
+# checkout and does not ask for the whole login screen, so what an older
+# release installed, and what a partial cleanup left, still count. The guard
+# against taking installed overlay files for the host's own must not depend on
+# them being current or complete. The sudoers grant is not looked for here,
+# where only root could: a new transaction looks for it before it records
+# anything.
+display_manager_overlay_present() {
+  local path exists config status
+  local -a own=(
+    "$login_splash_dir"
+    "$login_splash_releases"
+    "$login_colors_writer"
+    "$login_recover_helper"
+    "$wait_drm_helper"
+    "$login_reload_marker"
+    /etc/pam.d/omarchy-login
+    /var/lib/omarchy/login/colors
+    "${login_unit_targets[@]}"
+  )
+
+  for path in "${own[@]}"; do
+    exists=$(user_path_exists "$(system_path "$path")") || return 1
+    if [[ $exists == "yes" ]]; then
+      printf yes
+      return 0
+    fi
+  done
+
+  # greetd's configuration is the host's file. It counts when its command is
+  # this overlay's greeter, whatever PAM service it names beside it.
+  config=$(system_path /etc/greetd/config.toml)
+  exists=$(user_path_exists "$config") || return 1
+  if [[ $exists == "yes" ]]; then
+    [[ -f $config && -r $config ]] || return 1
+    status=0
+    grep -Eq "^[[:space:]]*command[[:space:]]*=.*$login_splash_dir/greeter" "$config" 2>/dev/null || status=$?
+    if (( status == 0 )); then
+      printf yes
+      return 0
+    elif (( status != 1 )); then
+      return 1
+    fi
+  fi
+  printf no
+}
+
+display_manager_missing_record_error() {
+  echo "Error: the Omarchy login screen is already configured, but its original rollback transaction is missing." >&2
+  echo "Repair the registration with the currently installed stages while omitting display-manager." >&2
+  echo "Refusing to record the installed Omarchy files as a false pre-install baseline." >&2
 }
 
 # A splash switch or a systemd reload an earlier run started and did not finish.
@@ -1004,7 +1087,7 @@ display_manager_configured() {
 }
 
 preflight_display_manager() {
-  local source alias_path alias_target expected_owner default_target transaction_id rendered greetd_enabled
+  local source alias_path alias_target expected_owner default_target transaction_id rendered greetd_enabled overlay_present
 
   if ! validate_display_manager_paths "${display_manager_paths[@]}"; then
     echo "Error: the managed display-manager paths are outside the supported scope, empty, or duplicated; fix the checkout before applying this stage." >&2
@@ -1051,11 +1134,16 @@ preflight_display_manager() {
     display_manager_repair_guidance
     echo "Refusing to replace it with a post-install baseline." >&2
     exit 1
-  elif display_manager_artifacts_installed; then
-    echo "Error: the Omarchy login screen is already configured, but its original rollback transaction is missing." >&2
-    echo "Repair the registration with the currently installed stages while omitting display-manager." >&2
-    echo "Refusing to record the installed Omarchy files as a false pre-install baseline." >&2
-    exit 1
+  else
+    overlay_present=$(display_manager_overlay_present) || {
+      echo "Error: could not tell whether the Omarchy login screen is already on this host: greetd's configuration or one of the login screen's own paths cannot be read." >&2
+      echo "Refusing to record a rollback baseline that might hold Omarchy's own files." >&2
+      exit 1
+    }
+    if [[ $overlay_present == "yes" ]]; then
+      display_manager_missing_record_error
+      exit 1
+    fi
   fi
 
   # The SDDM login an earlier release of this stage set up is undone by its own
@@ -1092,6 +1180,7 @@ preflight_display_manager() {
     "$checkout/bin/omarchy-system-login-recover" \
     "$checkout/bin/omarchy-system-wait-drm" \
     "$checkout/etc/pam.d/omarchy-login" \
+    "$checkout/etc/pam.d/greetd-greeter" \
     "$checkout/default/splash/ui/greeter.qml" \
     "${login_splash_files[@]/#/$checkout/default/splash/}" \
     "${login_unit_sources[@]/#/$checkout/etc/systemd/system/}"; do
@@ -1142,7 +1231,7 @@ display_manager_repair_guidance() {
 }
 
 begin_display_manager_transaction() {
-  local transaction_id transaction_dir index path recorded_path found sddm_enabled greetd_enabled default_target
+  local transaction_id transaction_dir index path recorded_path found sddm_enabled greetd_enabled default_target grant_exists
 
   transaction_id=$(display_manager_transaction_id || true)
   if [[ -n $transaction_id ]]; then
@@ -1177,6 +1266,15 @@ begin_display_manager_transaction() {
     flush_transaction_records "$transaction_dir"
     echo "    rollback: reusing transaction $transaction_id"
     return 0
+  fi
+
+  # Preflight has looked for the stage's own files that the user can see. Its
+  # sudoers grant only root can look for; one left behind is this overlay's,
+  # and a new transaction would record it as the host's.
+  grant_exists=$(privileged_probe exists "$(system_path "$login_colors_sudoers")")
+  if [[ $grant_exists == "yes" ]]; then
+    display_manager_missing_record_error
+    return 1
   fi
 
   # What is recorded is what rollback restores, so a state systemctl cannot
@@ -1242,7 +1340,7 @@ apply_display_manager() {
 
   echo "    writes: $login_splash_dir (a link switched to a complete new release in $login_splash_releases; older releases are kept)"
   echo "    writes: $login_colors_writer, $login_recover_helper, $wait_drm_helper"
-  echo "    writes: /etc/pam.d/omarchy-login, /usr/local/share/wayland-sessions/omarchy.desktop"
+  echo "    writes: /etc/pam.d/omarchy-login, /etc/pam.d/greetd-greeter, /usr/local/share/wayland-sessions/omarchy.desktop"
   echo "    writes: greetd and sleep-service drop-ins named 10-omarchy-overlay-*.conf under /etc/systemd/system"
   if (( login_colors_grant )); then
     echo "    writes: $login_colors_sudoers (passwordless login-screen colors for $current_user)"
@@ -1266,6 +1364,10 @@ apply_display_manager() {
   publish_login_file 755 "$staged/wait-drm" "$wait_drm_helper"
   # Before greetd's configuration names it: greetd won't start without it.
   publish_login_file 644 "$staged/pam.d/omarchy-login" /etc/pam.d/omarchy-login
+  # greetd runs the greeter under this service when it exists. Without it the
+  # greeter's own session falls back to the sessions' stack above, whose keyring
+  # module then fails for the greeter user at every boot.
+  publish_login_file 644 "$staged/pam.d/greetd-greeter" /etc/pam.d/greetd-greeter
   for unit in "${login_unit_targets[@]}"; do
     if ! cmp -s "$staged/units$unit" "$(system_path "$unit")"; then
       units_changed=1

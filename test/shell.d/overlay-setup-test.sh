@@ -108,6 +108,7 @@ printf '#!/usr/bin/ash\n' >"$splash_source/ui-launch"
 chmod +x "$splash_source/greeter" "$splash_source/layouts" "$splash_source/login-session" "$splash_source/ui-launch"
 printf 'session required pam_env.so conffile=/usr/share/omarchy/default/splash/login-session.env readenv=0\n' \
   >"$fake_checkout/etc/pam.d/omarchy-login"
+cp "$ROOT/etc/pam.d/greetd-greeter" "$fake_checkout/etc/pam.d/greetd-greeter"
 echo 'about branding' >"$fake_checkout/icon.txt"
 echo 'screensaver branding' >"$fake_checkout/logo.txt"
 : >"$fake_checkout/migrations/desktop-overlay/100-existing.sh"
@@ -1184,6 +1185,8 @@ grep -qx 'session: \["/usr/local/share/omarchy-overlay/splash/login-session"\]' 
   fail "the greeter UI starts the session from the overlay's copy"
 grep -qx 'session required pam_env.so conffile=/usr/local/share/omarchy-overlay/splash/login-session.env readenv=0' \
   "$system_root/etc/pam.d/omarchy-login" || fail "the sessions' PAM service reads the overlay's session environment"
+cmp -s "$fake_checkout/etc/pam.d/greetd-greeter" "$system_root/etc/pam.d/greetd-greeter" ||
+  fail "the greeter gets no PAM service of its own, so greetd runs it under the sessions' stack"
 [[ -x $overlay_share/splash/greeter && -x $overlay_share/splash/login-session && ! -x $overlay_share/splash/greeter.lua ]] ||
   fail "the login screen keeps its executables executable and nothing else"
 [[ ! -e $overlay_share/splash/ui-launch ]] || fail "display-manager installs the boot splash, which belongs to the host"
@@ -1410,6 +1413,72 @@ grep -q 'already configured, but its original rollback transaction is missing' "
   fail "display-manager setup does not explain the missing original baseline" "$(<"$test_tmp/setup-adopt-dm.err")"
 [[ ! -e $active_record ]] || fail "refused display-manager setup writes an active rollback record"
 [[ ! -s $sudo_log ]] || fail "false-baseline setup is detected after privileged writes" "$(<"$sudo_log")"
+# The same on a host that has gone back to SDDM with parts of the login screen
+# cleaned away. What is left need not match this checkout, be complete, or be
+# in use for it to be this overlay's and not the host's: each trace on its own
+# stops setup, and so does a configuration that cannot be read.
+cp -a "$system_root" "$test_tmp/system-root.saved"
+cp "$systemctl_state" "$test_tmp/systemctl.state.saved"
+printf 'sddm=enabled\ngreetd=disabled\ndefault=graphical.target\n' >"$systemctl_state"
+ln -sfn /usr/lib/systemd/system/sddm.service "$system_root/etc/systemd/system/display-manager.service"
+# $3 names the one leftover only root can look for: setup then stops once its
+# packages are in, but still before it records a transaction or writes any of
+# the login screen's files.
+setup_over_leftover() {
+  local leftover="$1" message="$2" as_root="${3:-}" recorded_before
+
+  : >"$sudo_log"
+  recorded_before=$(ls -A "$transactions")
+  if OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" \
+    run_setup display-manager >"$test_tmp/setup-leftover.out" 2>"$test_tmp/setup-leftover.err"; then
+    fail "display-manager setup takes $leftover for the host's own" "$(<"$sudo_log")"
+  fi
+  grep -q "$message" "$test_tmp/setup-leftover.err" ||
+    fail "display-manager setup does not stop for $leftover" "$(<"$test_tmp/setup-leftover.err")"
+  [[ ! -e $active_record && $(ls -A "$transactions") == "$recorded_before" ]] ||
+    fail "$leftover is recorded without its rollback transaction" "$(ls -A "$transactions")"
+  if [[ -z $as_root ]]; then
+    [[ ! -s $sudo_log ]] || fail "$leftover is found only after privileged work" "$(<"$sudo_log")"
+  elif grep -q "$system_root/etc/greetd\|$overlay_share\|systemctl" "$sudo_log"; then
+    fail "$leftover is written over without its rollback transaction" "$(<"$sudo_log")"
+  fi
+}
+already='already configured, but its original rollback transaction is missing'
+# An older release's install, which had no PAM service for the greeter yet.
+rm -f "$system_root/etc/pam.d/greetd-greeter"
+setup_over_leftover "an older release's login screen" "$already"
+# Only greetd's configuration still runs the greeter, under another service.
+rm -rf "$overlay_share" "$system_root/etc/pam.d/omarchy-login"
+find "$system_root/etc/systemd/system" -name '10-omarchy-overlay-*' -delete
+sed -i 's/^service = "omarchy-login"$/service = "greetd"/' "$greetd_config"
+grep -qx 'service = "greetd"' "$greetd_config" || fail "the fixture's greetd configuration has no service line to change"
+setup_over_leftover "a greetd configuration that runs the overlay's greeter" "$already"
+# The same configuration, unreadable: not knowing is not absence.
+chmod 000 "$greetd_config"
+setup_over_leftover "a greetd configuration it cannot read" 'could not tell whether the Omarchy login screen is already on this host'
+chmod 644 "$greetd_config"
+# The host's own configuration again, and one of the stage's files left: one
+# it installed, the marker of a reload it still owed, and last the sudoers
+# grant, which only root can look for.
+echo 'package greetd config' >"$greetd_config"
+rm -f "$grant"
+for leftover in "$overlay_share/splash.d" "$system_root/etc/pam.d/omarchy-login" "$overlay_share/daemon-reload-pending" "$grant"; do
+  mkdir -p "$(dirname "$leftover")"
+  if [[ -e $test_tmp/system-root.saved${leftover#"$system_root"} ]]; then
+    cp -a "$test_tmp/system-root.saved${leftover#"$system_root"}" "$leftover"
+  else
+    : >"$leftover"
+  fi
+  if [[ $leftover == "$grant" ]]; then
+    setup_over_leftover "a leftover ${leftover#"$system_root"}" "$already" as-root
+  else
+    setup_over_leftover "a leftover ${leftover#"$system_root"}" "$already"
+  fi
+  rm -rf "$leftover"
+done
+rm -rf "$system_root"
+mv "$test_tmp/system-root.saved" "$system_root"
+cp "$test_tmp/systemctl.state.saved" "$systemctl_state"
 
 mv "$active_record.saved" "$active_record"
 seed_registration core,link,config,session-entry,display-manager
@@ -1461,6 +1530,35 @@ future_line=$(grep -nx "$system_root/etc/sddm.conf.d/future.conf" "$transaction_
 [[ -n $future_line ]] && grep -qx 'host future config' "$transaction_dir/backup/$((future_line - 2))" ||
   fail "a newly managed path lacks its original backup"
 pass "rerunning display-manager keeps greetd's login choices and extends its transaction"
+
+# A transaction an older release recorded knows nothing of the greeter's PAM
+# service, and a host may have a service of that name of its own. The next run
+# captures the host's file before replacing it, and rollback puts it back.
+greeter_pam="$system_root/etc/pam.d/greetd-greeter"
+greeter_line=$(grep -nx "$greeter_pam" "$transaction_dir/inventory" | cut -d: -f1)
+last_index=$(( $(wc -l <"$transaction_dir/inventory") - 2 ))
+sed -i "${greeter_line}d" "$transaction_dir/inventory"
+rm -rf "$transaction_dir/path-$((greeter_line - 2))-state" "$transaction_dir/backup/$((greeter_line - 2))"
+for (( index = greeter_line - 1; index <= last_index; index++ )); do
+  mv "$transaction_dir/path-$index-state" "$transaction_dir/path-$((index - 1))-state"
+  if [[ -e $transaction_dir/backup/$index ]]; then
+    mv "$transaction_dir/backup/$index" "$transaction_dir/backup/$((index - 1))"
+  fi
+done
+echo 'host greeter stack' >"$greeter_pam"
+chmod 640 "$greeter_pam"
+OMARCHY_TEST_INSTALLED_PACKAGES="$core_packages greetd" run_setup display-manager >"$test_tmp/reapply-older.out" 2>&1 ||
+  fail "a rerun over an older release's transaction fails" "$(<"$test_tmp/reapply-older.out")"
+grep -Fxq "    rollback: reusing transaction $transaction_id" "$test_tmp/reapply-older.out" &&
+  grep -Fxq "    rollback: captured $greeter_pam" "$test_tmp/reapply-older.out" ||
+  fail "an older release's transaction is not extended with the greeter's PAM service" "$(<"$test_tmp/reapply-older.out")"
+greeter_line=$(grep -nx "$greeter_pam" "$transaction_dir/inventory" | cut -d: -f1 || true)
+[[ -n $greeter_line ]] && grep -qx 'host greeter stack' "$transaction_dir/backup/$((greeter_line - 2))" &&
+  [[ $(stat -c %a "$transaction_dir/backup/$((greeter_line - 2))") == "640" ]] ||
+  fail "the host's own greeter PAM service is not kept for rollback"
+cmp -s "$fake_checkout/etc/pam.d/greetd-greeter" "$greeter_pam" ||
+  fail "the greeter's PAM service is not installed over the host's"
+pass "an older release's transaction takes in the greeter's PAM service, keeping the host's own for rollback"
 
 : >"$sudo_log"
 : >"$call_log"
@@ -1771,6 +1869,8 @@ grep -qx "systemctl set-default multi-user.target" "$sudo_log" ||
 grep -qx 'package greetd config' "$greetd_config" || fail "rollback restores greetd's own configuration"
 [[ ! -e $overlay_share/splash && ! -e $overlay_share/splash.d && ! -e $overlay_share/login-colors && ! -e $system_root/etc/pam.d/omarchy-login && ! -e $grant ]] ||
   fail "rollback leaves the login screen, its PAM service, or its grant behind"
+grep -qx 'host greeter stack' "$system_root/etc/pam.d/greetd-greeter" && [[ $(stat -c %a "$system_root/etc/pam.d/greetd-greeter") == "640" ]] ||
+  fail "rollback does not put back the host's own greeter PAM service as it was"
 [[ ! -e $overlay_share/login-recover && ! -e $overlay_share/wait-drm && ! -e $wait_drm_unit &&
   ! -e $system_root/etc/systemd/system/systemd-suspend.service.d/10-omarchy-overlay-login-recover.conf ]] ||
   fail "rollback leaves the recovery and wait-for-GPU helpers or drop-ins behind"
