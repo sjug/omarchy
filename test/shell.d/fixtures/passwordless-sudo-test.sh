@@ -16,7 +16,8 @@ cleanup_grant_fixture() {
 }
 trap cleanup_grant_fixture EXIT
 export TEST_GRANT_ROOT=$test_tmp
-mkdir -p "$test_tmp/bin" "$test_tmp/etc/sudoers.d" "$test_tmp/etc/tmpfiles.d" "$test_tmp/run/lock" "$test_tmp/var/lib" "$test_tmp/hooks"
+mkdir -p "$test_tmp/bin" "$test_tmp/etc/sudoers.d" "$test_tmp/etc/tmpfiles.d" "$test_tmp/run/lock" "$test_tmp/var/lib" "$test_tmp/hooks" "$test_tmp/installed"
+install -m 755 /dev/null "$test_tmp/installed/omarchy-sudo-passwordless"
 cat >"$test_tmp/bin/mock" <<'STUB'
 #!/bin/bash
 set -euo pipefail
@@ -111,6 +112,8 @@ for name in ('omarchy-sudo-passwordless', 'omarchy-security-functions'):
         target = str(temp/'hooks') if path == '/usr/share/libalpm/hooks' else str(temp) + path
         text = text.replace(path, target)
     text = text.replace('((EUID == 0))', '((${TEST_EUID:-1} == 0))')
+    # The installed copy that sudo would run, which a test host need not have.
+    text = text.replace('readonly INSTALLED_SELF=/usr/bin/omarchy-sudo-passwordless', f'readonly INSTALLED_SELF={temp}/installed/omarchy-sudo-passwordless')
     for command in ('stat', 'chown', 'install', 'rm', 'mv', 'systemd-run', 'systemctl', 'date', 'getent', 'sudo', 'gum', 'omarchy-shell'):
         text = text.replace('/usr/bin/' + command, str(temp/'bin'/command))
     (temp/name).write_text(text)

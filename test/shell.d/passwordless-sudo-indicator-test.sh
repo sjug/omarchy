@@ -74,3 +74,29 @@ assert_disable_refreshes
 grant_args=(--disable)
 assert_disable_refreshes
 pass "disabling access refreshes the indicator"
+
+# Without the installed copy this checkout cannot inspect grants, so the
+# indicator's probe reports nothing to show, quietly and without asking sudo,
+# which would log each refusal as a failed authentication. The stand-in sudo
+# here would report an active grant. Usage errors still come first, and grant
+# changes say why they stop.
+mv "$test_tmp/installed/omarchy-sudo-passwordless" "$test_tmp/installed/absent"
+: >"$test_tmp/commands"
+without_installed_copy() {
+  TEST_STATUS=0 /usr/bin/bash -p "$test_tmp/omarchy-sudo-passwordless" "$@" >"$test_tmp/public.log" 2>&1
+}
+assert_status 1 without_installed_copy --active
+[[ ! -s $test_tmp/public.log ]] || fail "a probe without the installed copy is not quiet: $(<"$test_tmp/public.log")"
+assert_status 1 without_installed_copy --active extra
+grep -q '^Usage: ' "$test_tmp/public.log" || fail "a malformed probe without the installed copy loses its usage message"
+assert_status 1 without_installed_copy 15
+grep -q 'is not installed' "$test_tmp/public.log" || fail "enabling without the installed copy does not say why"
+assert_status 1 without_installed_copy --disable
+grep -q '^No policy was removed' "$test_tmp/public.log" || fail "disabling without the installed copy does not say that nothing was removed"
+assert_status 1 without_installed_copy
+grep -q '^No policy was removed' "$test_tmp/public.log" || fail "toggling without the installed copy does not say that nothing was removed"
+if grep -q '^sudo ' "$test_tmp/commands"; then
+  fail "sudo is asked although the installed copy is absent: $(<"$test_tmp/commands")"
+fi
+mv "$test_tmp/installed/absent" "$test_tmp/installed/omarchy-sudo-passwordless"
+pass "without the installed copy, probes stay quiet and grant changes stop before sudo"
