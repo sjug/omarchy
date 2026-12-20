@@ -33,6 +33,10 @@ hl.config({
     invisible = true,
     inactive_timeout = 3,
     hide_on_key_press = true,
+    -- As in the session (default/hypr/looknfeel.lua): syncing the cursor theme
+    -- with GSettings D-Bus-activates gvfsd and dconf-service as Hyprland
+    -- starts, and here the write fails as well, the greeter user having no home.
+    sync_gsettings_theme = false,
   },
 
   -- Hyprland's own update and donation screens would open over the login

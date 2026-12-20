@@ -22,6 +22,12 @@ done < <(/usr/share/omarchy/default/splash/layouts /etc/vconsole.conf)
 # The greeter user has no home of its own to keep caches and state in.
 export XDG_CACHE_HOME=$XDG_RUNTIME_DIR/cache XDG_STATE_HOME=$XDG_RUNTIME_DIR/state XDG_DATA_HOME=$XDG_RUNTIME_DIR/data
 
+# Qt registers with the desktop portal as it starts, which brings up
+# xdg-desktop-portal with its Hyprland and GTK backends, and PipeWire behind
+# them, for the greeter user. The login screen uses none of it, and the
+# Hyprland backend can crash when this compositor exits under it.
+export QT_NO_XDG_DESKTOP_PORTAL=1
+
 # aquamarine keeps whatever a display shows rather than set its mode, which is
 # the boot splash's picture only while omarchy-splash-hold.service says so.
 if [[ -e /run/omarchy-splash-hold/adopt ]]; then
