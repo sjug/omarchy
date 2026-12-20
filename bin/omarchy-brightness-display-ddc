@@ -12,6 +12,8 @@ step="${2:-}"
 cache_dir="${XDG_RUNTIME_DIR:-/tmp}/omarchy-brightness-display-ddc"
 cache_name="${monitor//[^[:alnum:]_.-]/_}"
 cache_file="$cache_dir/$cache_name.bus"
+scan_lock_file="$cache_dir/scan.lock"
+scan_record_file="$cache_dir/scan.record"
 unavailable_cache_seconds=60
 range_cache_seconds=10
 
@@ -20,8 +22,47 @@ cache_unavailable() {
   printf 'unavailable %s\n' "$(date +%s)" >"$cache_file" 2>/dev/null || true
 }
 
-detect_bus() {
-  ddcutil --skip-ddc-checks detect --brief 2>/dev/null | awk -v monitor="$monitor" '
+# The monitor's cache record, read into cached_state and the fields it has:
+#   absent       nothing usable is cached
+#   unavailable  the monitor was not found or did not answer within the last
+#                unavailable_cache_seconds; an older marker counts as absent and
+#                stays until the next record replaces it
+#   bus          cached_bus, found by a scan and not read from yet
+#   ranged       cached_bus, cached_maximum and cached_at, from a successful read
+load_cache() {
+  local first=""
+  local second=""
+  local third=""
+  local now=0
+
+  cached_state="absent"
+  cached_bus=""
+  cached_maximum=""
+  cached_at=""
+  [[ -r $cache_file ]] || return 0
+  read -r first second third _ <"$cache_file" || true
+
+  if [[ $first == "unavailable" ]]; then
+    now=$(date +%s)
+    if [[ $second =~ ^[0-9]+$ ]] && (( now - second < unavailable_cache_seconds )); then
+      cached_state="unavailable"
+    fi
+  elif [[ $first =~ ^[0-9]+$ ]]; then
+    cached_bus=$first
+    if [[ $second =~ ^[0-9]+$ ]]; then
+      cached_state="ranged"
+      cached_maximum=$second
+      cached_at=$third
+    else
+      cached_state="bus"
+    fi
+  fi
+}
+
+# Every monitor ddcutil finds, as "connector bus" lines. A name two cards both
+# use counts once, for the first of them, as a lookup by name always has.
+scan_buses() {
+  ddcutil --skip-ddc-checks detect --brief 2>/dev/null | awk '
     /I2C bus:/ {
       bus = $NF
       sub(/^.*\/i2c-/, "", bus)
@@ -30,44 +71,149 @@ detect_bus() {
     /DRM connector:/ {
       connector = $NF
       sub(/^card[0-9]+-/, "", connector)
-      if (connector == monitor && bus != "") {
-        print bus
-        exit
+      if (bus != "" && !(connector in seen)) {
+        seen[connector] = 1
+        print connector, bus
       }
       bus = ""
     }
   '
 }
 
-find_bus() {
-  local bus=""
-  local cached_value=""
-  local now=0
+# This monitor's bus among "connector bus" lines on stdin.
+bus_in_scan() {
+  awk -v monitor="$monitor" '$1 == monitor { print $2; exit }'
+}
 
-  if [[ -r $cache_file ]]; then
-    read -r bus cached_value <"$cache_file" || true
+# The scan record holds the last scan: a first line "<number> pending" from the
+# moment it starts, "<number> done" with its "connector bus" lines once it has
+# finished. Scans are numbered in the order they start. Replaced whole, so a
+# reader never sees part of one.
+write_scan_record() {
+  printf '%s\n%s\n' "$1" "$2" >"$scan_record_file.new" 2>/dev/null &&
+    mv -f "$scan_record_file.new" "$scan_record_file" 2>/dev/null || true
+}
+
+# The number of the last scan to have started, 0 when none has. Fails when the
+# record cannot be read as one.
+last_scan_started() {
+  local number=""
+
+  if [[ ! -e $scan_record_file ]]; then
+    printf '0\n'
+    return 0
   fi
+  read -r number _ <"$scan_record_file" 2>/dev/null || true
+  [[ $number =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$number"
+}
 
-  if [[ $bus == "unavailable" ]]; then
-    now=$(date +%s)
-    if [[ $cached_value =~ ^[0-9]+$ ]] && (( now - cached_value < unavailable_cache_seconds )); then
-      return 1
-    fi
-    bus=""
-    rm -f "$cache_file"
-  fi
+# Records what a scan found for this monitor and prints its bus. A wait that a
+# failed read imposed meanwhile stands, and a record already on that bus keeps
+# its range.
+cache_scanned_bus() {
+  local bus="$1"
 
-  if [[ -z $bus ]]; then
-    bus="$(detect_bus)" || return 1
-    if [[ ! $bus =~ ^[0-9]+$ ]]; then
-      cache_unavailable
-      return 1
-    fi
-    mkdir -p "$cache_dir" 2>/dev/null || true
+  load_cache
+  if [[ $cached_state == "unavailable" ]]; then
+    return 1
+  elif [[ ! $bus =~ ^[0-9]+$ ]]; then
+    cache_unavailable
+    return 1
+  elif [[ $cached_bus != "$bus" ]]; then
     printf '%s\n' "$bus" >"$cache_file" 2>/dev/null || true
   fi
-
   printf '%s\n' "$bus"
+}
+
+# A scan probes every display at once, and can make a monitor drop its link, so
+# calls that need one share it. They queue on a lock, and a call uses another's
+# scan only when that scan started after the call asked: it then shows the
+# monitor no earlier than the call's own would have. So a burst of calls is
+# answered by the scan under way when they arrive plus one more, not by one
+# each. After login the monitor panel reads every monitor at once from every
+# screen; with each call scanning for itself they waited on each other's buses
+# until ddcutil gave up on them.
+#
+# Scans are told apart by number, not by the clock, which can be set back.
+#
+# A call records only its own monitor, as if it had scanned alone, so a scan
+# never stands in for a monitor nobody asked about.
+find_bus() {
+  local bus=""
+  local asked_after=""
+  local number=""
+  local state=""
+  local scan=""
+  local scan_lock=""
+  local status=0
+
+  load_cache
+  if [[ $cached_state == "unavailable" ]]; then
+    return 1
+  elif [[ $cached_state != "absent" ]]; then
+    printf '%s\n' "$cached_bus"
+    return 0
+  fi
+
+  mkdir -p "$cache_dir" 2>/dev/null || true
+  asked_after=$(last_scan_started) || asked_after=""
+  if { exec {scan_lock}>"$scan_lock_file"; } 2>/dev/null && flock "$scan_lock"; then
+    if [[ -r $scan_record_file ]]; then
+      { read -r number state && scan=$(cat); } <"$scan_record_file" || true
+    fi
+    [[ $number =~ ^[0-9]+$ ]] || number=0
+    if [[ -z $asked_after || $state != "done" ]] || (( number <= asked_after )); then
+      (( number += 1 ))
+      write_scan_record "$number pending" ""
+      scan=$(scan_buses)
+      write_scan_record "$number done" "$scan"
+    fi
+    bus=$(bus_in_scan <<<"$scan")
+    cache_scanned_bus "$bus" || status=$?
+    exec {scan_lock}>&-
+  else
+    # Nowhere to queue: scan alone, as every call used to.
+    bus=$(scan_buses | bus_in_scan)
+    cache_scanned_bus "$bus" || status=$?
+  fi
+  return "$status"
+}
+
+# Runs a command that talks to one bus. It waits out a scan, which probes every
+# bus, and any other call on the same bus: ddcutil waits for traffic it
+# overlaps and gives up after a few seconds. The command decides from the
+# monitor's record and writes its outcome there before the locks go, so the
+# next call in the queue acts on it, and no scan's finding can cross it. Where
+# the locks cannot be taken the command runs regardless, as it always did.
+on_bus() {
+  local bus="$1"
+  local scan_lock=""
+  local bus_lock=""
+  local status=0
+  shift
+
+  mkdir -p "$cache_dir" 2>/dev/null || true
+  if { exec {scan_lock}>"$scan_lock_file"; } 2>/dev/null; then
+    flock -s "$scan_lock" || true
+  else
+    scan_lock=""
+  fi
+  if { exec {bus_lock}>"$cache_dir/bus-$bus.lock"; } 2>/dev/null; then
+    flock "$bus_lock" || true
+  else
+    bus_lock=""
+  fi
+
+  "$@" || status=$?
+
+  if [[ -n $bus_lock ]]; then
+    exec {bus_lock}>&-
+  fi
+  if [[ -n $scan_lock ]]; then
+    exec {scan_lock}>&-
+  fi
+  return "$status"
 }
 
 read_vcp() {
@@ -84,21 +230,34 @@ read_vcp() {
   '
 }
 
-read_brightness() {
-  local bus=""
-  local cached_bus=""
-  local cached_maximum=""
-  local now=0
+# Reads the monitor's brightness from its bus, run under on_bus, and prints the
+# bus, the value, the maximum, and 1 when the record now names that bus or 0
+# when it could not be written. A call ahead in the queue may have settled the
+# monitor meanwhile: one it found unreadable is not read again, and status 2,
+# with nothing read, says its record no longer names this bus. The last try
+# reads a bus that has no record regardless, which is every read where nothing
+# can be cached.
+read_bus() {
+  local bus="$1"
+  local last_try="$2"
+  local answered_before=0
+  local recorded=0
   local values=""
 
-  if [[ -r $cache_file ]]; then
-    read -r cached_bus cached_maximum _ <"$cache_file" || true
+  load_cache
+  if [[ $cached_state == "unavailable" ]]; then
+    return 1
+  elif [[ $cached_bus != "$bus" ]]; then
+    if [[ $cached_state != "absent" ]] || (( ! last_try )); then
+      return 2
+    fi
+  elif [[ $cached_state == "ranged" ]]; then
+    answered_before=1
   fi
 
-  bus="$(find_bus)" || return 1
   values="$(read_vcp "$bus")" || {
     # Only a successful read caches the maximum. A bus that answered before is detected again next call; any other is left alone for a while.
-    if [[ $cached_bus =~ ^[0-9]+$ && $cached_maximum =~ ^[0-9]+$ ]]; then
+    if (( answered_before )); then
       rm -f "$cache_file"
     else
       cache_unavailable
@@ -106,20 +265,63 @@ read_brightness() {
     return 1
   }
 
-  now=$(date +%s)
   mkdir -p "$cache_dir" 2>/dev/null || true
-  printf '%s %s %s\n' "$bus" "${values##* }" "$now" >"$cache_file" 2>/dev/null || true
-  printf '%s %s\n' "$bus" "$values"
+  if printf '%s %s %s\n' "$bus" "${values##* }" "$(date +%s)" >"$cache_file" 2>/dev/null; then
+    recorded=1
+  fi
+  printf '%s %s %s\n' "$bus" "$values" "$recorded"
 }
 
+read_brightness() {
+  local bus=""
+  local status=0
+  local try=0
+
+  for try in 1 2; do
+    bus="$(find_bus)" || return 1
+    status=0
+    on_bus "$bus" read_bus "$bus" "$(( try == 2 ))" || status=$?
+    (( status == 2 )) || return "$status"
+  done
+  return 1
+}
+
+# Sets the monitor's brightness on its bus, run under on_bus. $3 is 1 when
+# this call chose the bus with a record naming it. That record must still name
+# it: one a call ahead in the queue dropped, moved to another bus or marked
+# unreadable means the monitor is not known to be there now, and nothing is
+# written. Only where no record could be kept does a missing one not count.
+write_bus() {
+  local bus="$1"
+  local raw_target="$2"
+  local recorded="$3"
+
+  load_cache
+  if [[ $cached_bus != "$bus" ]] && { (( recorded )) || [[ $cached_state != "absent" ]]; }; then
+    return 1
+  fi
+
+  # Only the reads skip the DDC checks. Some monitors (LG UltraGear 5K, model
+  # WK95U) drop a setvcp sent with --skip-ddc-checks yet still report success,
+  # so the write keeps them at the cost of one extra round trip.
+  if ! ddcutil --bus "$bus" --noverify setvcp 10 "$raw_target" >/dev/null 2>&1; then
+    rm -f "$cache_file"
+    return 1
+  fi
+}
+
+cached_state="absent"
+cached_bus=""
+cached_maximum=""
+cached_at=""
 bus=""
 current=""
 maximum=""
+recorded=""
 percent=""
-range_cached_at=""
 
 if [[ -z $step ]]; then
-  read -r bus current maximum < <(read_brightness) || exit 1
+  read -r bus current maximum recorded < <(read_brightness) || exit 1
   [[ -n ${bus:-} && -n ${current:-} && -n ${maximum:-} ]] || exit 1
   (( percent = (current * 100 + maximum / 2) / maximum ))
   printf '%s\n' "$percent"
@@ -129,22 +331,22 @@ fi
 if [[ $step =~ ^([0-9]+)%$ ]]; then
   target="${BASH_REMATCH[1]}"
   range_cache_fresh=0
-  if [[ -r $cache_file ]]; then
-    read -r bus maximum range_cached_at <"$cache_file" || true
-  fi
-
-  if [[ $bus =~ ^[0-9]+$ && $maximum =~ ^[0-9]+$ && $range_cached_at =~ ^[0-9]+$ ]] && (( maximum > 0 )); then
+  load_cache
+  if [[ $cached_state == "ranged" && $cached_at =~ ^[0-9]+$ ]] && (( cached_maximum > 0 )); then
     now=$(date +%s)
-    if (( range_cached_at <= now && now - range_cached_at < range_cache_seconds )); then
+    if (( cached_at <= now && now - cached_at < range_cache_seconds )); then
       range_cache_fresh=1
+      bus=$cached_bus
+      maximum=$cached_maximum
+      recorded=1
     fi
   fi
 
   if (( ! range_cache_fresh )); then
-    read -r bus current maximum < <(read_brightness) || exit 1
+    read -r bus current maximum recorded < <(read_brightness) || exit 1
   fi
 elif [[ $step =~ ^\+([0-9]+)%$ ]]; then
-  read -r bus current maximum < <(read_brightness) || exit 1
+  read -r bus current maximum recorded < <(read_brightness) || exit 1
   [[ -n ${bus:-} && -n ${current:-} && -n ${maximum:-} ]] || exit 1
   (( percent = (current * 100 + maximum / 2) / maximum ))
   amount="${BASH_REMATCH[1]}"
@@ -154,7 +356,7 @@ elif [[ $step =~ ^\+([0-9]+)%$ ]]; then
     (( target = percent + amount ))
   fi
 elif [[ $step =~ ^([0-9]+)%-$ ]]; then
-  read -r bus current maximum < <(read_brightness) || exit 1
+  read -r bus current maximum recorded < <(read_brightness) || exit 1
   [[ -n ${bus:-} && -n ${current:-} && -n ${maximum:-} ]] || exit 1
   (( percent = (current * 100 + maximum / 2) / maximum ))
   amount="${BASH_REMATCH[1]}"
@@ -171,12 +373,6 @@ fi
 (( target > 100 )) && target=100
 (( raw_target = (target * maximum + 50) / 100 ))
 
-# Only the reads skip the DDC checks. Some monitors (LG UltraGear 5K, model
-# WK95U) drop a setvcp sent with --skip-ddc-checks yet still report success,
-# so the write keeps them at the cost of one extra round trip.
-if ! ddcutil --bus "$bus" --noverify setvcp 10 "$raw_target" >/dev/null 2>&1; then
-  rm -f "$cache_file"
-  exit 1
-fi
+on_bus "$bus" write_bus "$bus" "$raw_target" "${recorded:-0}" || exit 1
 
 printf '%s\n' "$target"

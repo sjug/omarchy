@@ -5,10 +5,19 @@ set -euo pipefail
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/base-test.sh"
 
 test_tmp=$(mktemp -d)
-trap 'rm -rf "$test_tmp"' EXIT
-
 mock_bin="$test_tmp/bin"
 call_log="$test_tmp/calls"
+
+# Lets go of whatever a failed case left held and waits for it, so no child
+# outlives the test.
+cleanup() {
+  : >"$call_log.release-scan" 2>/dev/null || true
+  : >"$call_log.release-read" 2>/dev/null || true
+  wait 2>/dev/null || true
+  rm -rf "$test_tmp"
+}
+trap cleanup EXIT
+
 runtime_dir="$test_tmp/runtime"
 mkdir -p "$mock_bin" "$runtime_dir"
 
@@ -39,15 +48,59 @@ cat >"$mock_bin/ddcutil" <<'SH'
 #!/bin/bash
 printf 'ddcutil %s\n' "$*" >>"$CALL_LOG"
 
+# Waits, for the cases that queue calls behind one another, until the test
+# lets go by creating the file. A test that never does has lost track of its
+# calls: after ten seconds the command fails, and says so.
+hold_until() {
+  for _ in {1..500}; do
+    [[ -e $1 ]] && return 0
+    sleep 0.02
+  done
+  printf 'held call was never let go: %s\n' "$1" >>"$CALL_LOG"
+  rm -rf "$CALL_LOG.scanning" "$CALL_LOG".reading-bus-*
+  exit 1
+}
+
 if [[ $* == *" detect --brief"* ]]; then
+  if [[ -n ${DDC_HOLD_SCAN:-} ]]; then
+    mkdir "$CALL_LOG.scanning" 2>/dev/null || printf 'overlapping scans\n' >>"$CALL_LOG"
+    hold_until "$CALL_LOG.release-scan"
+    rmdir "$CALL_LOG.scanning" 2>/dev/null || true
+  fi
   cat <<EOF
 Display 1
    I2C bus:             /dev/i2c-${DDC_BUS:-7}
    DRM connector:       card1-${DDC_CONNECTOR:-DP-1}
 EOF
+  if [[ -n ${DDC_SECOND_CONNECTOR:-} ]]; then
+    cat <<EOF
+
+Display 2
+   I2C bus:             /dev/i2c-${DDC_SECOND_BUS:-9}
+   DRM connector:       card${DDC_SECOND_CARD:-1}-$DDC_SECOND_CONNECTOR
+EOF
+  fi
 elif [[ $* == *" getvcp 10 "* ]]; then
+  # A read during a scan, or two reads of one bus at once, make the real
+  # ddcutil give up.
+  [[ ! -d $CALL_LOG.scanning ]] || printf 'read of bus %s during a scan\n' "$2" >>"$CALL_LOG"
+  mkdir "$CALL_LOG.reading-bus-$2" 2>/dev/null || printf 'overlapping reads of bus %s\n' "$2" >>"$CALL_LOG"
+  if [[ -n ${DDC_HOLD_READ:-} ]]; then
+    hold_until "$CALL_LOG.release-read"
+  fi
+  rmdir "$CALL_LOG.reading-bus-$2" 2>/dev/null || true
   [[ ${DDC_READ_FAIL:-0} == "1" ]] && exit 1
-  printf 'VCP 10 C %s %s\n' "${DDC_CURRENT:-40}" "${DDC_MAXIMUM:-80}"
+  # With DDC_READS_THAT_ANSWER only that many reads answer, counted here.
+  if [[ -n ${DDC_READS_THAT_ANSWER:-} ]]; then
+    printf 'x' >>"$CALL_LOG.reads"
+    (( $(wc -c <"$CALL_LOG.reads") <= DDC_READS_THAT_ANSWER )) || exit 1
+  fi
+  if [[ -n ${DDC_BUS_AS_CURRENT:-} ]]; then
+    # Each bus answers with its own number.
+    printf 'VCP 10 C %s 100\n' "$2"
+  else
+    printf 'VCP 10 C %s %s\n' "${DDC_CURRENT:-40}" "${DDC_MAXIMUM:-80}"
+  fi
 fi
 SH
 
@@ -63,9 +116,48 @@ platform_root_copy "$ROOT/bin/omarchy-brightness-display" "$brightness_display" 
 sed -i "s|/sys/class/drm|$test_tmp/drm|g" "$brightness_display"
 grep -qF "$test_tmp/drm/card" "$brightness_display" || fail "omarchy-brightness-display reads DRM connectors from the fixture"
 
+# The real flock, with each call logged beside the call log, so a case that
+# queues calls behind one another can tell when they have arrived.
+cat >"$mock_bin/flock" <<SH
+#!/bin/bash
+printf 'flock %s\\n' "\$*" >>"\$CALL_LOG.locks"
+exec "$(command -v flock)" "\$@"
+SH
+chmod +x "$mock_bin/flock"
+
 run_brightness() {
   CALL_LOG="$call_log" XDG_RUNTIME_DIR="$runtime_dir" \
     PATH="$mock_bin:$ROOT/bin:$PATH" "$brightness_display" "$@"
+}
+
+# Waits until the call log has $1 lines matching $2. A case goes on only once
+# its calls are where it means them to be: if they are not within five
+# seconds, it fails here and not on whatever they do next.
+wait_for_calls() {
+  local count=""
+
+  for _ in {1..250}; do
+    count=$(grep -cE "$2" "${3:-$call_log}" 2>/dev/null || true)
+    (( ${count:-0} >= $1 )) && return 0
+    sleep 0.02
+  done
+  fail "the calls a case waits for never arrived" "wanted $1 of '$2', saw ${count:-0}"
+}
+
+# The same for calls that have asked for a lock: every one of them with $2
+# "exclusive", those that asked to share one with "shared".
+wait_for_locks() {
+  local pattern='^flock [0-9]+$'
+
+  [[ $2 == "exclusive" ]] || pattern='^flock -s [0-9]+$'
+  wait_for_calls "$1" "$pattern" "$call_log.locks"
+}
+
+# Starts over with nothing cached and no call logged.
+ddc_cache="$runtime_dir/omarchy-brightness-display-ddc"
+reset_ddc() {
+  rm -rf "$ddc_cache" "$call_log".*
+  : >"$call_log"
 }
 
 brightness=$(run_brightness --monitor DP-1)
@@ -110,6 +202,173 @@ fi
 (( $(grep -c ' detect --brief' "$call_log") == detect_count + 1 )) || \
   fail "unsupported external monitor detection is temporarily cached"
 pass "unsupported external monitor has no brightness backend"
+
+# Right after login nothing is cached, and the monitor panel reads every
+# monitor at once from every screen. The first scan is held until all nine
+# calls have asked: they are answered by that scan and at most one more, each
+# gets its own monitor's brightness from its own bus, one that no scan found
+# fails, and no call talks to a bus during a scan or while another call does.
+reset_ddc
+burst_pids=()
+for reader in 1 2 3; do
+  for name in DP-1 DP-2 HDMI-A-1; do
+    {
+      status=0
+      brightness=$(DDC_HOLD_SCAN=1 DDC_SECOND_CONNECTOR=DP-2 DDC_BUS_AS_CURRENT=1 run_brightness --monitor "$name" 2>/dev/null) || status=$?
+      printf '%s %s\n' "$status" "$brightness" >"$test_tmp/burst-$reader-$name"
+    } >/dev/null 2>&1 &
+    burst_pids+=($!)
+  done
+done
+wait_for_locks 9 exclusive
+: >"$call_log.release-scan"
+wait "${burst_pids[@]}"
+scans=$(grep -c ' detect --brief' "$call_log")
+(( scans >= 1 && scans <= 2 )) ||
+  fail "calls that start together with nothing cached share their DDC scans" "$scans scans for 9 calls"
+if grep -q 'overlapping\|during a scan' "$call_log"; then
+  fail "calls overlap on a bus" "$(grep 'overlapping\|during a scan' "$call_log")"
+fi
+for reader in 1 2 3; do
+  [[ $(<"$test_tmp/burst-$reader-DP-1") == "0 7" && $(<"$test_tmp/burst-$reader-DP-2") == "0 9" && $(<"$test_tmp/burst-$reader-HDMI-A-1") == "1 " ]] ||
+    fail "every call of the burst answers for its own monitor" "$(head "$test_tmp"/burst-"$reader"-*)"
+done
+pass "calls that start together share their DDC scans and take turns on a bus"
+
+# A scan settles nothing for a monitor that did not ask. One that moved to
+# another bus since is found there by its own scan, so a write reaches it and
+# not whatever now answers on the bus an earlier scan saw it on.
+reset_ddc
+DDC_SECOND_CONNECTOR=DP-2 run_brightness --monitor DP-1 >/dev/null
+[[ ! -e $ddc_cache/DP-2.bus ]] || fail "a scan caches a bus for a monitor that did not ask" "$(<"$ddc_cache/DP-2.bus")"
+DDC_SECOND_CONNECTOR=DP-2 DDC_SECOND_BUS=11 run_brightness --no-osd --monitor DP-2 50% >/dev/null
+grep -q '^ddcutil --bus 11 --noverify setvcp 10 ' "$call_log" || fail "a write goes to the bus the monitor is on now" "$(grep setvcp "$call_log")"
+if grep -q '^ddcutil --bus 9 ' "$call_log"; then
+  fail "a write reaches the bus an earlier scan saw the monitor on" "$(grep -- '--bus 9 ' "$call_log")"
+fi
+pass "a scan answers only for the monitor that asked, so a write follows a monitor to its new bus"
+
+# The same while the scan is still under way: it saw the monitor before the
+# write asked, so the write waits for it and then looks for itself.
+reset_ddc
+DDC_HOLD_SCAN=1 DDC_SECOND_CONNECTOR=DP-2 run_brightness --monitor DP-1 >/dev/null 2>&1 &
+scan_pid=$!
+wait_for_calls 1 ' detect --brief'
+DDC_SECOND_CONNECTOR=DP-2 DDC_SECOND_BUS=11 run_brightness --no-osd --monitor DP-2 50% >/dev/null 2>&1 &
+write_pid=$!
+wait_for_locks 2 exclusive
+: >"$call_log.release-scan"
+wait "$scan_pid" "$write_pid" || true
+grep -q '^ddcutil --bus 11 --noverify setvcp 10 ' "$call_log" ||
+  fail "a write that arrives during a scan goes to the bus the monitor is on now" "$(grep -- '--bus' "$call_log")"
+if grep -q '^ddcutil --bus 9 ' "$call_log"; then
+  fail "a write trusts a scan that saw the monitor before the write asked" "$(grep -- '--bus 9 ' "$call_log")"
+fi
+pass "a write that arrives during a scan does not trust what that scan saw"
+
+# A name two cards both use means the first of them, however the calls fall.
+reset_ddc
+duplicate=$(DDC_SECOND_CONNECTOR=DP-1 DDC_SECOND_CARD=2 DDC_BUS_AS_CURRENT=1 run_brightness --monitor DP-1)
+[[ $duplicate == "7" ]] || fail "a connector name on two cards reads the first card's monitor" "actual: $duplicate"
+pass "a connector name on two cards reads the first card's monitor"
+
+# The wait a failed read imposes on its monitor outlasts another monitor's scan.
+reset_ddc
+if DDC_READ_FAIL=1 run_brightness --monitor DP-1 >/dev/null 2>&1; then
+  fail "an unreadable monitor reports a brightness"
+fi
+run_brightness --monitor HDMI-A-1 >/dev/null 2>&1 || true
+get_count=$(grep -c ' getvcp 10 ' "$call_log")
+if run_brightness --monitor DP-1 >/dev/null 2>&1; then
+  fail "a monitor whose read just failed is read again after another monitor's scan"
+fi
+(( $(grep -c ' getvcp 10 ' "$call_log") == get_count )) ||
+  fail "another monitor's scan lifts the wait after a failed read"
+pass "another monitor's scan does not lift the wait after a failed read"
+
+# A call for a cached monitor waits for a scan under way rather than talking
+# to a bus the scan is probing.
+reset_ddc
+DDC_BUS_AS_CURRENT=1 run_brightness --monitor DP-1 >/dev/null
+DDC_HOLD_SCAN=1 run_brightness --monitor HDMI-A-1 >/dev/null 2>&1 &
+scan_pid=$!
+wait_for_calls 2 ' detect --brief'
+DDC_BUS_AS_CURRENT=1 run_brightness --monitor DP-1 >"$test_tmp/read-during-scan" 2>/dev/null &
+read_pid=$!
+wait_for_locks 2 shared
+: >"$call_log.release-scan"
+wait "$scan_pid" "$read_pid" || true
+[[ $(<"$test_tmp/read-during-scan") == "7" ]] || fail "a read that waited for a scan still answers" "actual: $(<"$test_tmp/read-during-scan")"
+if grep -q 'during a scan' "$call_log"; then
+  fail "a cached monitor is read while a scan probes its bus" "$(grep 'during a scan' "$call_log")"
+fi
+pass "a read waits for a scan under way"
+
+# Calls queued behind a read act on what it found. The first read of a monitor
+# is held until two more calls wait for its bus, and then fails: the monitor is
+# left alone for a while, so the other two do not read it too.
+reset_ddc
+DDC_READ_FAIL=1 DDC_HOLD_READ=1 run_brightness --monitor DP-1 >/dev/null 2>&1 &
+queue_pids=($!)
+wait_for_calls 1 ' getvcp 10 '
+for reader in 2 3; do
+  DDC_READ_FAIL=1 run_brightness --monitor DP-1 >/dev/null 2>&1 &
+  queue_pids+=($!)
+done
+wait_for_locks 4 exclusive
+: >"$call_log.release-read"
+for pid in "${queue_pids[@]}"; do
+  if wait "$pid"; then
+    fail "a call queued behind a failed read reports a brightness"
+  fi
+done
+(( $(grep -c ' getvcp 10 ' "$call_log") == 1 )) ||
+  fail "calls queued behind a failed read each read the monitor again" "$(grep -c ' getvcp 10 ' "$call_log") reads"
+pass "calls queued behind a failed read leave the monitor alone"
+
+# A write queued behind a read acts on what the read found as well. The
+# monitor's range is cached, a read of it is held, and a write made within the
+# range's lifetime waits for the bus. The read then fails, which drops the
+# record so the monitor is looked for again: it may have moved, and nothing is
+# written to the bus it was on.
+reset_ddc
+run_brightness --monitor DP-1 >/dev/null
+DDC_READ_FAIL=1 DDC_HOLD_READ=1 run_brightness --monitor DP-1 >/dev/null 2>&1 &
+read_pid=$!
+wait_for_calls 2 ' getvcp 10 '
+run_brightness --no-osd --monitor DP-1 50% >/dev/null 2>&1 &
+write_pid=$!
+wait_for_locks 4 exclusive
+: >"$call_log.release-read"
+wait "$read_pid" || true
+if wait "$write_pid"; then
+  fail "a write that wrote nothing reports success"
+fi
+if grep -q ' setvcp ' "$call_log"; then
+  fail "a write goes to a bus whose record the read ahead of it dropped" "$(grep ' setvcp ' "$call_log")"
+fi
+[[ ! -e $ddc_cache/DP-1.bus ]] || fail "the failed read leaves the monitor's record" "$(<"$ddc_cache/DP-1.bus")"
+pass "a write queued behind a read that dropped the monitor's record writes nothing"
+
+# The first read of a monitor answers, and a second call, queued behind it
+# before it did, fails once. The monitor has answered, so it is not left alone:
+# the next call finds it again.
+reset_ddc
+DDC_READS_THAT_ANSWER=1 DDC_HOLD_READ=1 run_brightness --monitor DP-1 >/dev/null 2>&1 &
+queue_pids=($!)
+wait_for_calls 1 ' getvcp 10 '
+DDC_READS_THAT_ANSWER=1 run_brightness --monitor DP-1 >/dev/null 2>&1 &
+queue_pids+=($!)
+wait_for_locks 3 exclusive
+: >"$call_log.release-read"
+wait "${queue_pids[@]}" || true
+(( $(grep -c ' getvcp 10 ' "$call_log") == 2 )) || fail "the second of two queued calls reads the monitor" "$(grep -c ' getvcp 10 ' "$call_log") reads"
+brightness=$(run_brightness --monitor DP-1) || fail "one failed read after a good one leaves the monitor alone for a while" "$(cat "$ddc_cache/DP-1.bus" 2>&1)"
+[[ $brightness == "50" ]] || fail "the monitor is read again after one failed read" "actual: $brightness"
+pass "one failed read behind a good one does not hide the monitor"
+
+reset_ddc
+run_brightness --monitor DP-1 >/dev/null
 
 rm -f "$runtime_dir/omarchy-brightness-display-ddc/DP-1.bus"
 detect_count=$(grep -c ' detect --brief' "$call_log")
